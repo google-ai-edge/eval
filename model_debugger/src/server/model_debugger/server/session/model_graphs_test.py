@@ -784,7 +784,7 @@ class PyTorchGraphsTest(absltest.TestCase):
     self.assertIn(
         'was not kept: The execution graph is not of format 1', state.text
     )
-    with self.assertRaisesRegex(ValueError, 'not a PyTorch model'):
+    with self.assertRaisesRegex(ValueError, 'converted, not exported'):
       self.graphs.keep_exported(self.world.model, path, source)
 
   def test_external_model_graph_is_unavailable_without_pytorch_messages(self):
@@ -806,6 +806,70 @@ class PyTorchGraphsTest(absltest.TestCase):
     arch, reason = self.graphs.known_architecture(ext_model)
     self.assertIsNone(arch)
     self.assertEqual(reason, state.text)
+
+  def test_external_runtime_exported_graph_is_kept_and_served(self):
+    """An external runtime exports its execution graph and serves it as-is."""
+    external_dir = self.root / 'external_model'
+    external_dir.mkdir()
+    (external_dir / 'manifest.json').write_text('{}', encoding='utf-8')
+    external = self.world.models.add_local_directory(
+        external_dir, 'ExternalRuntime'
+    )
+    self.assertEqual(
+        self.graphs.state(external.artifact).status, model_graphs.UNAVAILABLE
+    )
+    graph = {
+        'id': 'decode',
+        'nodes': [
+            {
+                'id': '0',
+                'label': 'FULLY_CONNECTED',
+                'namespace': 'layer_0/mlp',
+                'outputsMetadata': [{
+                    'id': '0',
+                    'attrs': [
+                        {'key': 'point_id', 'value': 'decode:m.s.0.tap_0'},
+                        {'key': 'observable', 'value': 'true'},
+                        {'key': 'tensor_shape', 'value': 'float32[1,1,6]'},
+                        {'key': 'layer', 'value': '0'},
+                        {'key': 'capture_key', 'value': 'post_m.s.0.tap_0'},
+                    ],
+                }],
+            },
+            {
+                'id': '1',
+                'label': 'FULLY_CONNECTED',
+                'namespace': 'layer_1/mlp',
+                'outputsMetadata': [],
+            },
+        ],
+    }
+    path = self.root / 'external_execution_graph.json.gz'
+    path.write_bytes(
+        gzip.compress(
+            json.dumps({
+                'format': 1,
+                'graphs': [graph],
+                'steps': {'decode': 1},
+                'modules': {},
+                'seconds': 0.1,
+            }).encode()
+        )
+    )
+    source = {'session': 's1', 'turn': 1, 'side': 'ref'}
+    self.assertEqual(
+        self.graphs.exported(external.artifact, path, source), ['decode']
+    )
+    state = self.graphs.state(external.artifact)
+    self.assertEqual(state.status, model_graphs.COMPLETED)
+    facts = self.graphs.facts(external)
+    self.assertEqual(facts.layer_ids['decode'], (0, 1))
+    self.assertEqual(self.graphs.graph(external, 'decode'), graph)
+    self.assertEqual(
+        self.graphs.tensor(external, 'decode', '0', '0')['point_id'],
+        'decode:m.s.0.tap_0',
+    )
+    self.assertIsNone(self.graphs.architecture(external)['architecture'])
 
 
 if __name__ == '__main__':

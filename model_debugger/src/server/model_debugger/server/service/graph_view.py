@@ -132,6 +132,22 @@ def graph(
             ),
         },
     )
+  if model.runtime != model_store.LITERT_LM:
+    source = entry.get('source', {})
+    return model_graph.collection(
+        found,
+        f'{model.name} · {signature}',
+        {
+            'signature': signature,
+            'runs': _RUNS.get(entry['runs'], entry['runs']),
+            'model sha256': model.sha256,
+            'exported': (
+                f'by the {model.runtime} runner: the {signature} pass of '
+                f'step {entry["step"]}, turn {source.get("turn", "?")} of '
+                f'Session {source.get("session", "?")}'
+            ),
+        },
+    )
   return model_graph.collection(
       found,
       f'{model.name} · {signature}',
