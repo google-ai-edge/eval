@@ -131,6 +131,53 @@ class FlagProblemsTest(absltest.TestCase):
         ],
     )
 
+  def test_external_runner_and_model_multi_runtime_parsing(self):
+    """Named and unnamed --external_runner/--external_model flags parse."""
+    self.assertEqual(
+        server_main._parse_named('RtA=/bin/true', 'External'),  # pylint: disable=protected-access
+        ('RtA', '/bin/true'),
+    )
+    self.assertEqual(
+        server_main._parse_named('/path/with=eq/bin', 'External'),  # pylint: disable=protected-access
+        ('External', '/path/with=eq/bin'),
+    )
+    self.assertEqual(
+        _problems(
+            f'--external_runner=RtA={self.runner}',
+            f'--external_model=RtA={self.hf}',
+            f'--external_runner=RtB={self.runner} --flag',
+            f'--external_model=RtB={self.hf}',
+        ),
+        [],
+    )
+    with flagsaver.flagsaver():
+      flags.FLAGS([
+          'model-debugger-server',
+          f'--external_runner=RtA={self.runner}',
+          f'--external_model=RtA={self.hf}',
+      ])
+      runners = server_main._parse_external_runners()  # pylint: disable=protected-access
+      self.assertEqual(runners, {'RtA': (str(self.runner),)})
+      self.assertEqual(
+          server_main._parse_external_models(runners),  # pylint: disable=protected-access
+          [(self.hf, 'RtA')],
+      )
+    self.assertTrue(
+        any(
+            'needs --external_runner' in p
+            for p in _problems(f'--external_model=RtA={self.hf}')
+        )
+    )
+    self.assertTrue(
+        any(
+            'unknown external runtime' in p
+            for p in _problems(
+                f'--external_runner=RtA={self.runner}',
+                f'--external_model=RtB={self.hf}',
+            )
+        )
+    )
+
   def test_a_graph_timeout_that_is_no_number(self):
     """--graph_timeout is a number of seconds."""
     self.assertEqual(

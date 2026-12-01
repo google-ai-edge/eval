@@ -594,11 +594,14 @@ def _describe(
   return description
 
 
-def _runner(info: runner_pb2.RunnerInfo) -> str:
+def _runner(info: runner_pb2.RunnerInfo, runtime: str = '') -> str:
   """The runner that reported `info`, as a reason names it."""
   version = info.runtime.version[:12] or '(no version)'
   if info.runtime.name == runner_pb2.RuntimeInfo.PYTORCH:
     return f'The PyTorch runner last on this device, {version},'
+  if info.runtime.name == runner_pb2.RuntimeInfo.EXTERNAL:
+    label = runtime or 'external'
+    return f'The {label} runner last on this device, {version},'
   return f'The runner last on this device, LiteRT-LM {version},'
 
 
@@ -740,15 +743,21 @@ def chat_options(
   pytorch = runtime == PYTORCH or (
       info is not None and info.runtime.name == runner_pb2.RuntimeInfo.PYTORCH
   )
+  external = runtime not in (LITERT_LM, PYTORCH) or (
+      info is not None and info.runtime.name == runner_pb2.RuntimeInfo.EXTERNAL
+  )
   if info is None and pytorch:
     chat = {}
     reason = _PYTORCH_NOT_TAKEN
+  elif info is None and external:
+    chat = {}
+    reason = f"{runtime}'s runner does not take it."
   elif info is None:
     chat = {name: {} for name in options.GENERATION_RUNTIME_OPTIONS.values()}
     reason = _NOT_TAKEN
   else:
     chat = _properties(info.runtime.chat_options_schema)
-    reason = f'{_runner(info)} does not take it.'
+    reason = f'{_runner(info, runtime)} does not take it.'
   described = []
   for option in CHAT_OPTIONS:
     name = options.GENERATION_RUNTIME_OPTIONS.get(option.key)
@@ -787,6 +796,23 @@ def runtime_options(
   """
   if runtime == PYTORCH:
     session = pytorch_session_options(info)
+  elif runtime != LITERT_LM:
+    if info is None:
+      load = {}
+      reason = f"{runtime}'s runner does not take it."
+    else:
+      load = _properties(info.runtime.load_options_schema)
+      reason = f'{_runner(info, runtime)} does not take it.'
+    session = _session_options(SESSION_OPTIONS, load, {}, reason, info)
+    for opt in session:
+      if opt['key'] == 'backend':
+        opt['choices'] = ['CPU']
+      elif opt['key'] == 'contextLength':
+        opt['minimum'] = 1
+        opt['help'] = (
+            'Most tokens the model holds, prompt and reply together; the '
+            'model must support it.'
+        )
   else:
     session = session_options(info)
   backends = next(o for o in session if o['key'] == 'backend')['choices']

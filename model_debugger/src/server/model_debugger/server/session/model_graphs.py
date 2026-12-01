@@ -162,6 +162,8 @@ _CONVERTED = 'converted.json'
 # The layout of a PyTorch model's kept graph; its modules' classes.
 _PYTORCH_LAYOUT = 1
 _MODULES = 'modules.json'
+# Optional architecture skeleton and bindings exported by an external runner.
+_ARCHITECTURE = 'architecture.json'
 # How often a conversion that waits for another looks whether it is stopped.
 _WAIT_SECONDS = 0.25
 # How long close() waits for a conversion to end once told to stop; it
@@ -182,9 +184,19 @@ def pytorch_identity() -> str:
   )
 
 
+def exported_identity() -> str:
+  """What names an external runner's kept graphs: format and layout."""
+  return (
+      "the external runner's execution graph, format "
+      f'{pytorch_graph.FORMAT}, layout {_PYTORCH_LAYOUT}'
+  )
+
+
 def _identity(model: model_store.Model) -> str:
   if model.runtime == model_store.PYTORCH:
     return pytorch_identity()
+  if model.runtime != model_store.LITERT_LM:
+    return exported_identity()
   return identity()
 
 
@@ -323,13 +335,19 @@ class ModelGraphs:
 
   def _state(self, model: model_store.Model) -> State:
     """Returns the current graph state of a resolved model."""
-    if model.runtime == model_store.PYTORCH:
+    if model.runtime != model_store.LITERT_LM:
       manifest = self._manifest(model)
       if manifest is not None:
         return State(COMPLETED, manifest=manifest)
       with self._lock:
         failed = self._keep_failures.get(model.sha256)
-      text = NO_PYTORCH_GRAPH
+      if model.runtime == model_store.PYTORCH:
+        text = NO_PYTORCH_GRAPH
+      else:
+        text = (
+            f'The execution graph of this {model.runtime} model is not kept '
+            'yet: run a turn of a Session with it to export its graph.'
+        )
       if failed:
         text += f' The last one a turn exported was not kept: {failed}'
       return State(UNAVAILABLE, text=text)
@@ -388,6 +406,11 @@ class ModelGraphs:
     if state.status == COMPLETED:
       facts = self._read(model, state.manifest)
       return Layers(facts.layer_stems.stems, facts.layer_groups)
+    if state.status == UNAVAILABLE and model.runtime != model_store.PYTORCH:
+      return Layers(
+          None,
+          reason=f'is not kept for a {model.runtime} model',
+      )
     return Layers(
         None,
         reason={
@@ -428,6 +451,11 @@ class ModelGraphs:
     graphs = self._graphs(model, manifest)
     if model.runtime == model_store.PYTORCH:
       found = _pytorch_facts(graphs)
+      with self._lock:
+        self._facts[key] = found
+      return found
+    if model.runtime != model_store.LITERT_LM:
+      found = _external_facts(graphs)
       with self._lock:
         self._facts[key] = found
       return found
@@ -546,6 +574,10 @@ class ModelGraphs:
             NOT_AN_ANCHOR,
             _module_points(model, signature, graph, stem),
         )
+      if entry['name'] == signature and (
+          model.runtime != model_store.LITERT_LM
+      ):
+        return self._kept(model, entry)
       if entry['name'] == signature:
         facts = self._read(model, manifest)
         return model_graph.annotate(
@@ -704,6 +736,8 @@ class ModelGraphs:
           f'The architecture of {model.name} is found in its graph, '
           f'which failed to convert: {state.error}'
       )
+    if state.status == UNAVAILABLE and model.runtime != model_store.PYTORCH:
+      return None, state.text
     if state.status != COMPLETED:
       return None, (
           f'The architecture of {model.name} is found in its graph, '
@@ -724,6 +758,18 @@ class ModelGraphs:
     """The architecture, bound to the graphs as they are served."""
     if model.runtime == model_store.PYTORCH:
       return self._bound_pytorch(model, manifest)
+    if model.runtime != model_store.LITERT_LM:
+      arch_path = self._directory / model.sha256 / _ARCHITECTURE
+      if arch_path.is_file():
+        return json_file.read_json(arch_path)
+      return {
+          'architecture': None,
+          'family': None,
+          'text': '',
+          'error': '',
+          'skeleton': None,
+          'bindings': {},
+      }
     facts = self._read(model, manifest)
     stems = facts.layer_stems.stems
     graphs = {
@@ -885,21 +931,26 @@ class ModelGraphs:
         had them all.
 
     Raises:
-        ValueError: The model is not a PyTorch model's, or the file is
-          not what its runner writes.
+        ValueError: The model is a LiteRT-LM model (converted, not exported),
+          or the file is not what its runner writes.
         OSError: It cannot be read, or the graph not written.
     """
-    if model.runtime != model_store.PYTORCH:
-      raise ValueError(f'{model.name} is not a PyTorch model.')
+    if model.runtime == model_store.LITERT_LM:
+      raise ValueError(
+          f'{model.name} is a LiteRT-LM model; its graph is converted, not'
+          ' exported.'
+      )
     started = time.monotonic()
     with self._keeping:
       manifest = self._manifest(model)
       kept = {} if manifest is None else manifest['signatures']
       have = {entry['name'] for entry in kept}
       with gzip.open(path, 'rt', encoding='utf-8') as file:
-        exported = pytorch_graph.read(json.load(file))
+        raw = json.load(file)
+      exported = pytorch_graph.read(raw)
+      raw_arch = raw.get('architecture') if isinstance(raw, dict) else None
       new = [name for name in exported.graphs if name not in have]
-      if not new:
+      if not new and not isinstance(raw_arch, dict):
         return []
       directory = self._directory / model.sha256
       pending = self._directory / (workspace.PENDING + uuid.uuid4().hex)
@@ -916,6 +967,31 @@ class ModelGraphs:
         )
         modules.update(exported.modules)
         json_file.write_json(pending / _MODULES, modules)
+        prev_arch_path = directory / _ARCHITECTURE
+        prev_arch = (
+            json_file.read_json(prev_arch_path)
+            if manifest is not None and prev_arch_path.is_file()
+            else None
+        )
+        if isinstance(raw_arch, dict):
+          merged_arch = dict(raw_arch)
+          if isinstance(prev_arch, dict):
+            prev_bindings = prev_arch.get('bindings')
+            raw_bindings = raw_arch.get('bindings')
+            merged_bindings = (
+                dict(prev_bindings) if isinstance(prev_bindings, dict) else {}
+            )
+            if isinstance(raw_bindings, dict):
+              merged_bindings.update(raw_bindings)
+            merged_arch['bindings'] = merged_bindings
+          json_file.write_json(pending / _ARCHITECTURE, merged_arch)
+        elif prev_arch is not None:
+          json_file.write_json(pending / _ARCHITECTURE, prev_arch)
+        op_fn = (
+            pytorch_graph.operators
+            if model.runtime == model_store.PYTORCH
+            else model_graph.operators
+        )
         for name in new:
           graph = exported.graphs[name]
           body = json.dumps(graph, separators=(',', ':')).encode()
@@ -927,7 +1003,7 @@ class ModelGraphs:
               'runs': 'always',
               'step': exported.steps[name],
               'file': file_name,
-              'operators': len(pytorch_graph.operators(graph)),
+              'operators': len(op_fn(graph)),
               'nodes': len(graph['nodes']),
               'bytes': len(body),
               'gz_bytes': (pending / file_name).stat().st_size,
@@ -936,8 +1012,8 @@ class ModelGraphs:
         json_file.write_json(
             pending / _MANIFEST,
             {
-                'identity': pytorch_identity(),
-                'runtime': model_store.PYTORCH,
+                'identity': _identity(model),
+                'runtime': model.runtime,
                 'model': {
                     'sha256': model.sha256,
                     'name': model.name,
@@ -1354,6 +1430,23 @@ def _pytorch_facts(graphs: dict[str, dict[str, Any]]) -> Facts:
   stems = model_graph.layer_stems(
       graphs, segments=True, operators_of=pytorch_graph.operators
   )
+  layer_ids = {
+      name: model_graph.operator_layers(graph, stems.stems.get(name))
+      for name, graph in graphs.items()
+  }
+  return Facts(
+      stems,
+      {name: {} for name in stems.stems},
+      {name: len(ids) for name, ids in layer_ids.items()},
+      layer_ids,
+  )
+
+
+def _external_facts(graphs: dict[str, dict[str, Any]]) -> Facts:
+  """What the server says of an external runner's exported graphs."""
+  stems = model_graph.layer_stems(graphs)
+  if not stems.stems:
+    stems = model_graph.layer_stems(graphs, segments=True)
   layer_ids = {
       name: model_graph.operator_layers(graph, stems.stems.get(name))
       for name, graph in graphs.items()

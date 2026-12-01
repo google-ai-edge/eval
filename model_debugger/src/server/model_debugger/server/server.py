@@ -25,6 +25,7 @@ starts.
 """
 
 import atexit
+from collections.abc import Mapping, Sequence
 import dataclasses
 import errno
 import pathlib
@@ -133,6 +134,11 @@ class Server:
       host: str = HOST,
       check_host: bool = True,
       android_app: pathlib.Path | None = None,
+      external_runner: tuple[str, ...] | None = None,
+      external_runtime: str = '',
+      external_models: Sequence[pathlib.Path] = (),
+      external_runners: Mapping[str, tuple[str, ...]] | None = None,
+      local_models: Sequence[tuple[pathlib.Path, str]] = (),
   ) -> 'Server':
     """Binds the port and opens the service; accepts nothing until wait().
 
@@ -160,17 +166,37 @@ class Server:
         android_app: The Android Runner App's APK, installed on a phone that
           lacks it or has another version as a Session starts there; None to
           install none.
+        external_runner: The command that runs the external runner on this
+          computer, which reads its model in place; None for none.
+        external_runtime: The name of the runtime it hosts.
+        external_models: The model directories of this computer it runs.
 
     Raises:
         PortInUseError: The port, or every default one, is in use.
         CannotListenError: The port cannot be bound for another reason
           (one below 1024, say).
         WorkspaceInUseError: Another server holds the workspace.
+        ValueError: `external_runtime` is invalid, `external_models` is given
+          without `external_runner`, or a local model is not a directory.
     """
-    listener = _listen(host, port)
     builds = runner_builds.RunnerBuilds(
-        kept_builds, runner, pytorch_runner, pytorch_setup
+        kept_builds,
+        runner,
+        pytorch_runner,
+        pytorch_setup,
+        external_runner,
+        external_runtime,
+        external_runners=external_runners,
     )
+    if external_models and not builds.external_runtime:
+      raise ValueError(
+          'External models require external_runner to be configured.'
+      )
+    all_local_models = [
+        *[(path, builds.external_runtime) for path in external_models],
+        *local_models,
+    ]
+    listener = _listen(host, port)
     try:
       service = server_service.ServerService.create(
           workspace if workspace is not None else default_workspace(),
@@ -180,6 +206,7 @@ class Server:
           hosts=(
               (*server_service.LOOPBACK_HOSTS, host) if check_host else None
           ),
+          local_models=all_local_models,
       )
     except BaseException:
       listener.close()

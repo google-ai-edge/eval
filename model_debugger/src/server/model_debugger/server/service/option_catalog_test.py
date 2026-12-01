@@ -296,6 +296,15 @@ class OptionCatalogTest(absltest.TestCase):
         },
     )
 
+  def test_external_runtime_options_clamp_backend_and_context_length(self):
+    """External runtime options restrict backend to CPU and allow contextLength >= 1."""
+    result = option_catalog.runtime_options(None, runtime='Other')
+    self.assertEqual(result['backends'], ['CPU'])
+    session = _by_key(result['session_options'])
+    self.assertEqual(session['backend']['choices'], ['CPU'])
+    self.assertEqual(session['contextLength']['minimum'], 1)
+    self.assertNotIn('Gemma 4', session['contextLength']['help'])
+
 
 if __name__ == '__main__':
   test_main.main()

@@ -246,6 +246,32 @@ class ModelFactsTest(absltest.TestCase):
     self.assertIsNone(model_facts.pieces(self._litertlm()))
     self.assertIsNone(model_facts.pieces(self.tmp_path / 'none'))
 
+  def test_a_sentencepiece_file_in_a_directory_matches_litertlm(self):
+    """A directory's tokenizer.model or manifest tokenizer shares the digest."""
+    litertlm = self._litertlm(
+        (schema.AnySectionDataType.SP_Tokenizer, _sentencepiece(PIECES))
+    )
+    direct = self.tmp_path / 'sp_direct'
+    direct.mkdir()
+    (direct / 'tokenizer.model').write_bytes(_sentencepiece(PIECES))
+    from_manifest = self.tmp_path / 'sp_manifest'
+    from_manifest.mkdir()
+    (from_manifest / 'custom.spm').write_bytes(_sentencepiece(PIECES))
+    (from_manifest / 'manifest.json').write_text(
+        json.dumps({'tokenizer': 'custom.spm'}), encoding='utf-8'
+    )
+    expected_sha = model_facts.describe(litertlm)['vocabulary']['table_sha256']
+    expected_pieces = tuple(piece.encode() for piece in PIECES)
+    for directory, source in (
+        (direct, 'tokenizer.model'),
+        (from_manifest, 'custom.spm'),
+    ):
+      vocab = model_facts.describe(directory)['vocabulary']
+      self.assertIsNotNone(vocab)
+      self.assertEqual(vocab['table_sha256'], expected_sha)
+      self.assertEqual(vocab['source'], source)
+      self.assertEqual(model_facts.pieces(directory), expected_pieces)
+
   def test_kv_inputs_of_one_scale_are_listed(self):
     """Integer KV inputs of one scale, and only they, are listed."""
     self.assertEqual(

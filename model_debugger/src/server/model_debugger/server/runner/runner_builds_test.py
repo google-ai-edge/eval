@@ -277,6 +277,82 @@ class RunnerBuildsTest(absltest.TestCase):
     (development,) = runner_builds.RunnerBuilds(None, runner).list()
     self.assertEqual(development.commit, '')
 
+  def test_the_external_runner_is_listed_under_its_runtime(self):
+    """Listed last, labelled by its runtime, run by its command."""
+    runner = self.tmp_path / 'external'
+    runner.write_text('#!/bin/sh\n')
+    runner.chmod(0o755)
+    builds = runner_builds.RunnerBuilds(
+        None, None, external=(str(runner), '--flag'), external_runtime='Other'
+    )
+    (build,) = builds.list()
+    self.assertEqual(build.id, runner_builds.EXTERNAL)
+    self.assertEqual(build.runtime, 'Other')
+    self.assertEqual(build.label, 'Other runner')
+    self.assertTrue(build.available)
+    self.assertEqual(builds.external_runtime, 'Other')
+    self.assertEqual(
+        builds.command(runner_builds.EXTERNAL), (str(runner), '--flag')
+    )
+
+  def test_the_external_runner_needs_a_runtime_of_its_own(self):
+    """No name, invalid chars, or built-in runtime: refused; padded: stripped."""
+    for name in (
+        '',
+        '   ',
+        runner_builds.LITERT_LM,
+        f' {runner_builds.LITERT_LM} ',
+        runner_builds.PYTORCH_RUNTIME,
+        'Bad\nName',
+        'x' * 200,
+    ):
+      with self.assertRaises(ValueError):
+        runner_builds.RunnerBuilds(
+            None, None, external=('runner',), external_runtime=name
+        )
+    builds = runner_builds.RunnerBuilds(
+        None, None, external=('runner',), external_runtime='  Other  '
+    )
+    self.assertEqual(builds.external_runtime, 'Other')
+
+  def test_no_external_runner_is_not_there(self):
+    """Choosing the external runner of a server that has none."""
+    with self.assertRaisesRegex(
+        runner_builds.NotThereError, '--external_runner'
+    ):
+      self._builds().command(runner_builds.EXTERNAL)
+
+  def test_multiple_external_runners_get_distinct_build_ids(self):
+    """Two external runtimes are listed under distinct external:<runtime> ids."""
+    runner_a = self.tmp_path / 'runner_a'
+    runner_b = self.tmp_path / 'runner_b'
+    for r in (runner_a, runner_b):
+      r.write_text('#!/bin/sh\n')
+      r.chmod(0o755)
+    builds = runner_builds.RunnerBuilds(
+        None,
+        None,
+        external_runners={
+            'RuntimeA': (str(runner_a),),
+            'RuntimeB': (str(runner_b), '--b'),
+        },
+    )
+    listed = builds.list()
+    self.assertEqual(
+        [(b.id, b.runtime, b.label) for b in listed],
+        [
+            ('external:RuntimeA', 'RuntimeA', 'RuntimeA runner'),
+            ('external:RuntimeB', 'RuntimeB', 'RuntimeB runner'),
+        ],
+    )
+    self.assertEqual(builds.external_runtimes, ('RuntimeA', 'RuntimeB'))
+    self.assertEqual(builds.command('external:RuntimeA'), (str(runner_a),))
+    self.assertEqual(
+        builds.command('external:RuntimeB'), (str(runner_b), '--b')
+    )
+    with self.assertRaises(runner_builds.NotThereError):
+      builds.command(runner_builds.EXTERNAL)
+
 
 if __name__ == '__main__':
   test_main.main()

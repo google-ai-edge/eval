@@ -132,6 +132,27 @@ _PYTORCH_RUNNER = flags.DEFINE_string(
     f'would split it (default: {_PYTORCH_RUNNER_IN_PROJECT}, in a checkout); '
     "'' for none",
 )
+_EXTERNAL_RUNNER = flags.DEFINE_multi_string(
+    'external_runner',
+    [],
+    'the command that runs a runner of another runtime on this computer, as '
+    'a shell would split it: it serves the runner protocol and reads its '
+    'model in place, given --model_dir as the PyTorch runner is. Repeat with '
+    'NAME=COMMAND (e.g. --external_runner=RuntimeA=/path/a) to host multiple '
+    'external runtimes',
+)
+_EXTERNAL_RUNTIME = flags.DEFINE_string(
+    'external_runtime',
+    'External',
+    "the name of an unnamed --external_runner's runtime, as the UI shows it",
+)
+_EXTERNAL_MODEL = flags.DEFINE_multi_string(
+    'external_model',
+    [],
+    'a model directory of this computer that an external runner runs, '
+    'offered among the models on the server; repeat it for more, or prefix '
+    'with NAME=DIR when hosting multiple external runtimes',
+)
 # The levels of the runners' output --runner_log names.
 _RUNNER_LOG_LEVELS = types.MappingProxyType({
     'info': python_logging.INFO,
@@ -329,6 +350,57 @@ def flag_problems() -> list[str]:
         repr(_PYTORCH_RUNNER.value),
         _command_problem(_PYTORCH_RUNNER.value),
     )
+  seen_runtimes: set[str] = set()
+  for entry in _EXTERNAL_RUNNER.value:
+    runtime, command = _parse_named(entry, _EXTERNAL_RUNTIME.value)
+    try:
+      runtime = server_lib.runner_builds.validate_external_runtime(runtime)
+    except ValueError:
+      check(
+          'external_runner',
+          repr(entry),
+          f'{runtime!r} is not a runtime name of its own',
+      )
+    else:
+      if runtime in seen_runtimes:
+        check('external_runner', repr(entry), f'duplicate runtime {runtime!r}')
+      else:
+        seen_runtimes.add(runtime)
+    if not command.strip():
+      check('external_runner', repr(entry), 'missing command')
+    else:
+      check('external_runner', repr(entry), _command_problem(command))
+  try:
+    server_lib.runner_builds.validate_external_runtime(_EXTERNAL_RUNTIME.value)
+  except ValueError:
+    check(
+        'external_runtime',
+        repr(_EXTERNAL_RUNTIME.value),
+        'not a name of its own',
+    )
+  default_runtime = (
+      next(iter(seen_runtimes))
+      if len(seen_runtimes) == 1
+      else _EXTERNAL_RUNTIME.value
+  )
+  for model in _EXTERNAL_MODEL.value:
+    runtime, path = _parse_named(model, default_runtime)
+    if not path.strip():
+      check('external_model', model, 'missing directory path')
+    else:
+      check(
+          'external_model',
+          model,
+          _directory_problem(pathlib.Path(path).expanduser()),
+      )
+    if seen_runtimes and runtime not in seen_runtimes:
+      check(
+          'external_model',
+          model,
+          f'unknown external runtime {runtime!r}',
+      )
+  if _EXTERNAL_MODEL.value and not _EXTERNAL_RUNNER.value:
+    check('external_model', _EXTERNAL_MODEL.value[0], 'needs --external_runner')
   # The default needs not be there: src/runner's cli:keep makes it.
   if flags.FLAGS['kept_builds'].present:
     check(
@@ -347,6 +419,40 @@ def flag_problems() -> list[str]:
   return problems
 
 
+def _parse_named(spec: str, default_runtime: str) -> tuple[str, str]:
+  """Splits an optional `Runtime=value` flag entry."""
+  if '=' in spec:
+    prefix, rest = spec.split('=', 1)
+    if prefix and '/' not in prefix and not any(c.isspace() for c in prefix):
+      return prefix, rest
+  return default_runtime, spec
+
+
+def _parse_external_runners() -> dict[str, tuple[str, ...]]:
+  """Parses --external_runner entries into {runtime: command_tuple}."""
+  runners: dict[str, tuple[str, ...]] = {}
+  for entry in _EXTERNAL_RUNNER.value:
+    runtime, command = _parse_named(entry, _EXTERNAL_RUNTIME.value)
+    parts = _expand_command(command)
+    if parts:
+      runners[runtime] = parts
+  return runners
+
+
+def _parse_external_models(
+    runners: dict[str, tuple[str, ...]],
+) -> list[tuple[pathlib.Path, str]]:
+  """Parses --external_model entries into [(path, runtime)]."""
+  default_runtime = (
+      next(iter(runners)) if len(runners) == 1 else _EXTERNAL_RUNTIME.value
+  )
+  parsed: list[tuple[pathlib.Path, str]] = []
+  for entry in _EXTERNAL_MODEL.value:
+    runtime, path = _parse_named(entry, default_runtime)
+    parsed.append((pathlib.Path(path).expanduser(), runtime))
+  return parsed
+
+
 def _fail(problem: str) -> SystemExit:
   """The exit of a mistake: one line on stderr, and status 1."""
   return SystemExit(f'{_PROGRAM}: {problem}')
@@ -358,6 +464,25 @@ def _parse_flags(argv: list[str]) -> list[str]:
     return flags.FLAGS(argv)
   except flags.Error as error:
     raise _fail(str(error)) from None
+
+
+def _expand_command(text: str | None) -> tuple[str, ...] | None:
+  """Splits a runner command and expands a leading `~` in its program path.
+
+  Args:
+    text: Shell-formatted runner command, or None.
+
+  Returns:
+    The split command tuple, or None when `text` is None or empty.
+  """
+  if not text:
+    return None
+  words = shlex.split(text)
+  if not words:
+    return None
+  if '/' in words[0]:
+    words[0] = str(pathlib.Path(words[0]).expanduser())
+  return tuple(words)
 
 
 def main(argv: Sequence[str]) -> None:
@@ -403,6 +528,8 @@ def main(argv: Sequence[str]) -> None:
         host=_HOST.value,
         check_host=_CHECK_HOST,
         android_app=android_app,
+        external_runners=(ext_runners := _parse_external_runners()),
+        local_models=_parse_external_models(ext_runners),
     )
   except server_lib.PortInUseError as error:
     # The reason alone, on stderr, and exit status 1: no traceback.

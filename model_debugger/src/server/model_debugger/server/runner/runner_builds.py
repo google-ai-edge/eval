@@ -32,6 +32,7 @@ when it runs: its side then checks the commit (session/side.py).
 # class body would name if annotations were evaluated on definition.
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import datetime
 import hashlib
@@ -46,6 +47,29 @@ from typing import Any
 DEVELOPMENT = 'dev'
 # The id of the PyTorch runner, the one build of PyTorch runs.
 PYTORCH = 'pytorch'
+# The id of the external runner: a runner of another runtime, which the server
+# knows only by the command that runs it and the runtime name it was given
+# (RunnerBuilds). Like the PyTorch runner, it reads its model in place.
+EXTERNAL = 'external'
+
+
+def external_id(runtime: str) -> str:
+  """The build id of an external runner hosting `runtime`."""
+  return f'{EXTERNAL}:{runtime}'
+
+
+def is_external(build_id: str | None) -> bool:
+  """Whether `build_id` names an external runner build."""
+  return build_id == EXTERNAL or (
+      isinstance(build_id, str) and build_id.startswith(f'{EXTERNAL}:')
+  )
+
+
+def is_in_place(build_id: str | None) -> bool:
+  """Whether `build_id` reads its model in place (--model_dir)."""
+  return build_id == PYTORCH or is_external(build_id)
+
+
 # The runtimes a build hosts, as the UI names them.
 LITERT_LM = 'LiteRT-LM'
 PYTORCH_RUNTIME = 'PyTorch'
@@ -73,6 +97,37 @@ _UNDATED = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 _LIBRARY = 'liblitert-lm.dylib'
 _COMMIT = re.compile(r'[0-9a-f]{40}')
 _CHUNK = 1 << 20
+_RUNTIME_NAME_LIMIT = 128
+
+
+def validate_external_runtime(runtime: str) -> str:
+  """Normalizes and validates an external runner's runtime name.
+
+  Args:
+      runtime: The configured external runtime name.
+
+  Returns:
+      The stripped runtime name.
+
+  Raises:
+      ValueError: `runtime` is empty/whitespace, exceeds the length limit,
+        contains control characters, or names a built-in runtime.
+  """
+  if not isinstance(runtime, str):
+    raise ValueError(
+        f'The external runner needs a runtime name of its own, not {runtime!r}.'
+    )
+  stripped = runtime.strip()
+  if (
+      not stripped
+      or stripped in (LITERT_LM, PYTORCH_RUNTIME)
+      or len(stripped) > _RUNTIME_NAME_LIMIT
+      or any(ord(char) < 32 for char in stripped)
+  ):
+    raise ValueError(
+        f'The external runner needs a runtime name of its own, not {runtime!r}.'
+    )
+  return stripped
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,9 +145,10 @@ class Build:
       sha256: The SHA-256 of each file of a kept build, by name, as build.json
         has them; empty for the development build, which is run as it is.
       reason: Why it cannot be launched; '' when it can.
-      runtime: The runtime its runner hosts: LITERT_LM or PYTORCH_RUNTIME.
+      runtime: The runtime its runner hosts: LITERT_LM, PYTORCH_RUNTIME or the
+        external runtime's name.
       command: The command that runs it, if not its runner alone (the PyTorch
-        runner's).
+        and external runners').
   """
 
   id: str
@@ -115,6 +171,8 @@ class Build:
     """What the user knows it by; unique among the builds listed."""
     if self.id == PYTORCH:
       return 'PyTorch runner'
+    if is_external(self.id):
+      return f'{self.runtime} runner'
     if self.id == DEVELOPMENT:
       return 'Development build · ' + (
           f'LiteRT-LM {self.commit[:12]}'
@@ -158,6 +216,9 @@ class RunnerBuilds:
       development: pathlib.Path | None,
       pytorch: tuple[str, ...] | None = None,
       pytorch_setup: str = '',
+      external: tuple[str, ...] | None = None,
+      external_runtime: str = '',
+      external_runners: Mapping[str, tuple[str, ...]] | None = None,
   ) -> None:
     """Lists the builds kept in `kept` and the runner `development`.
 
@@ -169,11 +230,44 @@ class RunnerBuilds:
         pytorch: The command that runs the PyTorch runner, or None for none.
         pytorch_setup: How to make that command, as a clause, for the reason it
           cannot be launched while it is not there.
+        external: The command that runs the external runner, or None for none.
+        external_runtime: The name of the runtime it hosts, as the UI shows it
+          and models and runs record it; required with `external`.
+        external_runners: Additional external runners, keyed by runtime name.
+
+    Raises:
+        ValueError: An external runner comes without a runtime name, or with one
+          of the runtimes this server knows itself, or duplicates another.
     """
     self._kept = kept
     self._development = development
     self._pytorch = tuple(pytorch) if pytorch else None
     self._pytorch_setup = pytorch_setup
+    self._externals: dict[str, tuple[str, ...]] = {}
+    if external:
+      runtime_name = validate_external_runtime(external_runtime)
+      self._externals[runtime_name] = tuple(external)
+    for runtime_name, command in (external_runners or {}).items():
+      runtime_name = validate_external_runtime(runtime_name)
+      if runtime_name in self._externals:
+        raise ValueError(
+            f'Duplicate external runner for runtime {runtime_name!r}.'
+        )
+      if not command:
+        raise ValueError(
+            f'External runner command for {runtime_name!r} must not be empty.'
+        )
+      self._externals[runtime_name] = tuple(command)
+
+  @property
+  def external_runtime(self) -> str:
+    """The first external runner's runtime name; '' when there is none."""
+    return next(iter(self._externals), '')
+
+  @property
+  def external_runtimes(self) -> tuple[str, ...]:
+    """Every registered external runner's runtime name."""
+    return tuple(self._externals)
 
   @property
   def kept_directory(self) -> pathlib.Path | None:
@@ -224,6 +318,24 @@ class RunnerBuilds:
               command=self._pytorch,
           )
       )
+    single = len(self._externals) == 1
+    for runtime_name, command in self._externals.items():
+      reason = ''
+      if shutil.which(command[0]) is None:
+        reason = f'{command[0]} is not there'
+      builds.append(
+          Build(
+              EXTERNAL if single else external_id(runtime_name),
+              pathlib.Path(command[0]),
+              commit='',
+              commit_date='',
+              cl='',
+              sha256={},
+              reason=reason,
+              runtime=runtime_name,
+              command=command,
+          )
+      )
     return builds
 
   def command(self, build_id: str | None) -> tuple[str, ...]:
@@ -246,6 +358,30 @@ class RunnerBuilds:
       if not build.available:
         raise RuntimeError(f'{build.label} cannot be launched: {build.reason}.')
       return self._pytorch
+    if is_external(build_id):
+      if not self._externals:
+        raise NotThereError(
+            'This server runs no external runner',
+            'start it with --external_runner',
+        )
+      if build_id == EXTERNAL:
+        if len(self._externals) != 1:
+          raise NotThereError(
+              'This server runs multiple external runners',
+              'choose the build for a specific external runtime',
+          )
+        runtime_name = next(iter(self._externals))
+      else:
+        runtime_name = build_id.split(':', 1)[1]
+        if runtime_name not in self._externals:
+          raise NotThereError(
+              f'This server runs no {runtime_name} runner',
+              'start it with --external_runner',
+          )
+      build = next(b for b in self.list() if b.runtime == runtime_name)
+      if not build.available:
+        raise RuntimeError(f'{build.label} cannot be launched: {build.reason}.')
+      return self._externals[runtime_name]
     return (str(self.runner(build_id)),)
 
   def runner(self, build_id: str | None) -> pathlib.Path:

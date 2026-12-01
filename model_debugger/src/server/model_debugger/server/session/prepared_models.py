@@ -464,12 +464,55 @@ class PreparedModels:
         for run in pytorch
         if run.get('observe') == options_lib.OBSERVE_ANCHORS
     ]
-    if not points and not observing:
+    external = [
+        run
+        for run in record['runs']
+        if (run.get('runtime') or model_store.LITERT_LM)
+        not in (model_store.LITERT_LM, model_store.PYTORCH)
+    ]
+    has_manual = False
+    if (
+        not points
+        and not observing
+        and self._mappings is not None
+        and len(record['runs']) == 2
+    ):
+      try:
+        pair_models = [
+            self._models.get(run.get('artifact', '')) for run in record['runs']
+        ]
+        has_manual = bool(
+            pair_models[0].sha256 != pair_models[1].sha256
+            and self._mappings.pairs(
+                pair_models[0].sha256, pair_models[1].sha256
+            )
+        )
+      except _UNREADABLE:
+        has_manual = False
+    if not points and not observing and not has_manual:
       return tensor_analysis.nothing(), []
     sides, models = {}, {}
     paired: list[counterparts.Counterpart] = []
     for run in record['runs']:
-      if run.get('runtime') == model_store.PYTORCH:
+      runtime = run.get('runtime') or model_store.LITERT_LM
+      if runtime == model_store.PYTORCH:
+        continue
+      if runtime != model_store.LITERT_LM:
+        try:
+          model = self._models.get(run.get('artifact', ''))
+        except _UNREADABLE as error:
+          return (
+              tensor_analysis.nothing(
+                  tensor_analysis.MODEL_UNREADABLE,
+                  f'The points the {run["id"]} side observes cannot be '
+                  f'read from its model: {errors.message(error)}',
+              ),
+              [],
+          )
+        sides[run['id']] = tensor_analysis.Side(
+            model.sha256, (), runtime=model.runtime
+        )
+        models[run['id']] = model
         continue
       try:
         model = self._models.get(run.get('artifact', ''))
@@ -586,15 +629,17 @@ class PreparedModels:
     for pair in self._mappings.pairs(
         models['ref'].sha256, models['target'].sha256
     ):
-      found, why = {}, []
+      found, hand_keys, why = {}, {}, []
       for name, tensor in (('ref', pair.ref), ('target', pair.target)):
-        point, text = self._hand_point(
+        point, text, key = self._hand_point(
             sides[name], models[name], runs.get(name, {}), tensor
         )
         if point is None:
           why.append(f'{mappings_lib.SIDE_NAMES[name]} {text}')
         else:
           found[name] = point
+          if key is not None:
+            hand_keys[name] = key
       if why:
         placed.append(
             _ByHand(
@@ -628,8 +673,11 @@ class PreparedModels:
         keys = dict(side.keys)
         if point.id not in {each.id for each in side.points}:
           points = (*points, point)
-          module, _, edge = point.id.split(':', 1)[1].rpartition(':')
-          keys[point.id] = capture_index.module_key(module, edge)
+          if (hand_key := hand_keys.get(name)) is not None:
+            keys[point.id] = hand_key
+          else:
+            module, _, edge = point.id.split(':', 1)[1].rpartition(':')
+            keys[point.id] = capture_index.module_key(module, edge)
         places = dict(side.places)
         places[point.id] = (*places.get(point.id, ()), place)
         sides[name] = dataclasses.replace(
@@ -656,27 +704,79 @@ class PreparedModels:
       model: model_store.Model,
       run: dict[str, Any],
       tensor: mappings_lib.Tensor,
-  ) -> tuple[tap_scan.Point | None, str]:
+  ) -> tuple[tap_scan.Point | None, str, str | None]:
     """A side's point of a tensor a pair names, or why it has none."""
     mine = {point.id: point for point in side.points}
     if tensor.point in mine:
-      return mine[tensor.point], ''
+      return mine[tensor.point], '', None
+    if model.runtime == model_store.LITERT_LM:
+      return (
+          None,
+          (
+              f'{tensor.point} is not observed in this Session: add it in '
+              'Tensor capture (the Session editor) to compare it'
+          ),
+          None,
+      )
     if model.runtime != model_store.PYTORCH:
-      return None, (
-          f'{tensor.point} is not observed in this Session: add it in '
-          'Tensor capture (the Session editor) to compare it'
+      try:
+        facts = self._graphs.tensor(
+            model, tensor.signature, tensor.node, tensor.output
+        )
+      except (errors.NotFound, errors.Conflict) as error:
+        return None, errors.message(error).rstrip('.'), None
+      shape = mappings_lib.shape_of(facts.get('tensor_shape', ''))
+      if (
+          shape is None
+          or facts.get('point_id') != tensor.point
+          or facts.get('observable') != 'true'
+      ):
+        return (
+            None,
+            (
+                f'{tensor.point} is no longer what node {tensor.node}:'
+                f'{tensor.output} of its {tensor.signature} graph captures'
+            ),
+            None,
+        )
+      layer = facts.get('layer')
+      raw_name = facts.get('tensor_name') or tensor.point.split(':', 1)[-1]
+      capture_key = facts.get('capture_key') or f'post_{raw_name}'
+      return (
+          tap_scan.Point(
+              id=tensor.point,
+              signature=tensor.signature,
+              subgraph=0,
+              op=len(side.points),
+              output=0,
+              tensor=0,
+              tensor_name=raw_name,
+              shape=tuple(shape),
+              dtype=facts.get('tensor_dtype', ''),
+              operator='',
+              output_name=None,
+              context_axes=(),
+              reason='',
+              layer=int(layer) if layer and layer.isdigit() else None,
+          ),
+          '',
+          capture_key,
       )
     if run.get('observe') != options_lib.OBSERVE_ANCHORS:
-      return None, (
-          'PyTorch captures no tensors in this Session: turn its tensor '
-          'capture on in the Session editor'
+      return (
+          None,
+          (
+              'PyTorch captures no tensors in this Session: turn its tensor '
+              'capture on in the Session editor'
+          ),
+          None,
       )
     try:
       facts = self._graphs.tensor(
           model, tensor.signature, tensor.node, tensor.output
       )
     except (errors.NotFound, errors.Conflict) as error:
-      return None, errors.message(error).rstrip('.')
+      return None, errors.message(error).rstrip('.'), None
     shape = mappings_lib.shape_of(facts.get('tensor_shape', ''))
     _, module_edge = tensor.point.split(':', 1)
     module, _, edge = module_edge.rpartition(':')
@@ -685,9 +785,13 @@ class PreparedModels:
         or facts.get('point_id') != tensor.point
         or (edge not in ('in', 'out'))
     ):
-      return None, (
-          f'{tensor.point} is no longer what node {tensor.node}:'
-          f'{tensor.output} of its {tensor.signature} graph captures'
+      return (
+          None,
+          (
+              f'{tensor.point} is no longer what node {tensor.node}:'
+              f'{tensor.output} of its {tensor.signature} graph captures'
+          ),
+          None,
       )
     layer = facts.get('layer')
     dtype = next((point.dtype for point in side.points), '')
@@ -702,6 +806,7 @@ class PreparedModels:
             op=len(side.points),
         ),
         '',
+        None,
     )
 
   def manual_pairs(
@@ -750,7 +855,7 @@ class PreparedModels:
             ('ref', pair.ref),
             ('target', pair.target),
         ):
-          _, lacking = self._hand_point(
+          _, lacking, _ = self._hand_point(
               tensor_analysis.Side(models[name].sha256, ()),
               models[name],
               runs.get(name, {}),

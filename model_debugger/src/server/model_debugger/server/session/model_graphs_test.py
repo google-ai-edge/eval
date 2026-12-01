@@ -784,8 +784,152 @@ class PyTorchGraphsTest(absltest.TestCase):
     self.assertIn(
         'was not kept: The execution graph is not of format 1', state.text
     )
-    with self.assertRaisesRegex(ValueError, 'not a PyTorch model'):
+    with self.assertRaisesRegex(ValueError, 'converted, not exported'):
       self.graphs.keep_exported(self.world.model, path, source)
+
+  def test_external_model_graph_is_unavailable_without_pytorch_messages(self):
+    """External runtime models report UNAVAILABLE without PyTorch-specific prose."""
+    ext_dir = self.root / 'ext_model'
+    ext_dir.mkdir()
+    (ext_dir / 'weights.bin').write_bytes(b'w')
+    ext_model = self.world.models.add_local_directory(ext_dir, 'Other')
+
+    state = self.graphs.state(ext_model.artifact)
+    self.assertEqual(state.status, model_graphs.UNAVAILABLE)
+    self.assertIn('Other', state.text)
+
+    layers = self.graphs.layers(ext_model)
+    self.assertIsNone(layers.stems)
+    self.assertIn('Other', layers.reason)
+    self.assertNotIn('PyTorch', layers.reason)
+
+    arch, reason = self.graphs.known_architecture(ext_model)
+    self.assertIsNone(arch)
+    self.assertEqual(reason, state.text)
+
+  def test_external_runtime_exported_graph_is_kept_and_served(self):
+    """An external runtime exports its execution graph and serves it as-is."""
+    external_dir = self.root / 'external_model'
+    external_dir.mkdir()
+    (external_dir / 'manifest.json').write_text('{}', encoding='utf-8')
+    external = self.world.models.add_local_directory(
+        external_dir, 'ExternalRuntime'
+    )
+    self.assertEqual(
+        self.graphs.state(external.artifact).status, model_graphs.UNAVAILABLE
+    )
+    graph = {
+        'id': 'decode',
+        'nodes': [
+            {
+                'id': '0',
+                'label': 'FULLY_CONNECTED',
+                'namespace': 'layer_0/mlp',
+                'outputsMetadata': [{
+                    'id': '0',
+                    'attrs': [
+                        {'key': 'point_id', 'value': 'decode:m.s.0.tap_0'},
+                        {'key': 'observable', 'value': 'true'},
+                        {'key': 'tensor_shape', 'value': 'float32[1,1,6]'},
+                        {'key': 'layer', 'value': '0'},
+                        {'key': 'capture_key', 'value': 'post_m.s.0.tap_0'},
+                    ],
+                }],
+            },
+            {
+                'id': '1',
+                'label': 'FULLY_CONNECTED',
+                'namespace': 'layer_1/mlp',
+                'outputsMetadata': [],
+            },
+        ],
+    }
+    path = self.root / 'external_execution_graph.json.gz'
+    path.write_bytes(
+        gzip.compress(
+            json.dumps({
+                'format': 1,
+                'graphs': [graph],
+                'steps': {'decode': 1},
+                'modules': {},
+                'seconds': 0.1,
+            }).encode()
+        )
+    )
+    source = {'session': 's1', 'turn': 1, 'side': 'ref'}
+    self.assertEqual(
+        self.graphs.exported(external.artifact, path, source), ['decode']
+    )
+    state = self.graphs.state(external.artifact)
+    self.assertEqual(state.status, model_graphs.COMPLETED)
+    facts = self.graphs.facts(external)
+    self.assertEqual(facts.layer_ids['decode'], (0, 1))
+    self.assertEqual(self.graphs.graph(external, 'decode'), graph)
+    self.assertEqual(
+        self.graphs.tensor(external, 'decode', '0', '0')['point_id'],
+        'decode:m.s.0.tap_0',
+    )
+    self.assertIsNone(self.graphs.architecture(external)['architecture'])
+
+  def test_external_runtime_architecture_skeleton_persists_and_merges(self):
+    """Exported architecture skeletons persist and merge bindings across turns."""
+    external_dir = self.root / 'external_arch_model'
+    external_dir.mkdir()
+    (external_dir / 'manifest.json').write_text('{}', encoding='utf-8')
+    external = self.world.models.add_local_directory(
+        external_dir, 'ExternalRuntime'
+    )
+    source = {'session': 's1', 'turn': 1, 'side': 'ref'}
+    skeleton = {
+        'id': 'custom_arch',
+        'name': 'Custom Arch',
+        'layers': 2,
+        'blocks': [],
+    }
+
+    def _write_export(name: str, sig: str, node_id: str) -> pathlib.Path:
+      path = self.root / f'{name}.json.gz'
+      path.write_bytes(
+          gzip.compress(
+              json.dumps({
+                  'format': 1,
+                  'graphs': [{
+                      'id': sig,
+                      'nodes': [{
+                          'id': node_id,
+                          'label': 'ADD',
+                          'namespace': 'layer_0',
+                          'outputsMetadata': [],
+                      }],
+                  }],
+                  'steps': {sig: 1},
+                  'modules': {},
+                  'seconds': 0.1,
+                  'architecture': {
+                      'architecture': {'id': 'custom_arch', 'name': 'Custom'},
+                      'skeleton': skeleton,
+                      'bindings': {sig: {'layers': {'0': node_id}}},
+                  },
+              }).encode()
+          )
+      )
+      return path
+
+    self.assertEqual(
+        self.graphs.exported(
+            external.artifact, _write_export('t1', 'decode', 'n0'), source
+        ),
+        ['decode'],
+    )
+    self.assertEqual(
+        self.graphs.exported(
+            external.artifact, _write_export('t2', 'prefill', 'n1'), source
+        ),
+        ['prefill'],
+    )
+    arch = self.graphs.architecture(external)
+    self.assertEqual(arch['architecture']['id'], 'custom_arch')
+    self.assertEqual(set(arch['bindings']), {'decode', 'prefill'})
 
 
 if __name__ == '__main__':

@@ -236,6 +236,12 @@ class OpMenu:
     """A model's operators, or (None, PENDING or NONE, why)."""
     if model.runtime == model_store.PYTORCH:
       return self._pytorch(model)
+    if model.runtime != model_store.LITERT_LM:
+      return (
+          None,
+          NONE,
+          f'This server shows no graph of a {model.runtime} model.',
+      )
     return self._litert(model)
 
   def _pytorch(self, model: model_store.Model) -> tuple[_Side | None, str, str]:

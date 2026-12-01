@@ -578,6 +578,15 @@ class DeviceCatalogTest(absltest.TestCase):
     self.assertFalse(capabilities['available'])
     self.assertTrue(capabilities['reason'])
 
+  def test_external_runtime_capability_omits_hf_and_clamps_backend(self):
+    """External runtime capability uses CPU backend and disables server tap selection."""
+    cap = device_catalog.runtime_capability(True, '', runtime='Other')
+    self.assertEqual(cap['id'], 'Other')
+    self.assertEqual(cap['backends'], ['CPU'])
+    self.assertNotIn('huggingface', cap)
+    self.assertFalse(cap['tap']['available'])
+    self.assertIn('Other', cap['tap']['reason'])
+
 
 if __name__ == '__main__':
   test_main.main()
