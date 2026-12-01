@@ -64,6 +64,9 @@ class Workspace:
       models: Uploaded model files, named by their SHA-256.
       hf: The models downloaded from Hugging Face: huggingface_hub's cache
         layout (`models--<owner>--<name>/`), and its Xet cache in `xet/`.
+      local: Links to the model directories of this computer that the server was
+        started with, for the external runner (model_store), one per model,
+        named by its SHA-256.
       records: One JSON file per Session record.
       captures: One directory per Session holding its chats' captures, one
         directory each (chat_directory()).
@@ -96,6 +99,7 @@ class Workspace:
     self.root = pathlib.Path(root).expanduser().resolve()
     self.models = self.root / 'models'
     self.hf = self.root / 'hf'
+    self.local = self.root / 'local'
     self.records = self.root / 'records'
     self.captures = self.root / 'captures'
     self.uploads = self.root / 'uploads'
@@ -116,6 +120,7 @@ class Workspace:
     for directory in (
         self.models,
         self.hf,
+        self.local,
         self.records,
         self.captures,
         self.uploads,

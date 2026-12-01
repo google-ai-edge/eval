@@ -1208,7 +1208,10 @@ class SessionStore:
     clean = {'id': side}
     for key in _RUN_FIELDS:
       clean[key] = _text(run.get(key, ''), f'{where} {key}')
-    if clean['runtime'] not in _RUNTIMES:
+    # Any other runtime is the external runner's, which its models name.
+    if clean['runtime'] not in _RUNTIMES and not any(
+        model.runtime == clean['runtime'] for model in self._models.list()
+    ):
       raise ValueError(
           f'{where}: the runtime must be ' + ' or '.join(_RUNTIMES) + '.'
       )
@@ -1235,12 +1238,18 @@ class SessionStore:
     if not clean['device']:
       raise ValueError(f'{where}: select a device.')
     build = _text(run.get(_BUILD) or '', f'{where} runner version')
-    pytorch = clean['runtime'] == model_store.PYTORCH
-    if pytorch and build != runner_builds.PYTORCH:
-      raise ValueError(f'{where}: choose the PyTorch runner.')
+    # A runtime that reads its model in place has one runner build.
+    in_place = clean['runtime'] != model_store.LITERT_LM
+    expected = (
+        runner_builds.PYTORCH
+        if clean['runtime'] == model_store.PYTORCH
+        else runner_builds.EXTERNAL
+    )
+    if in_place and build != expected:
+      raise ValueError(f'{where}: choose the {clean["runtime"]} runner.')
     if build:
       if (
-          not pytorch
+          not in_place
           and build != runner_builds.DEVELOPMENT
           and not _COMMIT.fullmatch(build)
       ):
@@ -1249,8 +1258,10 @@ class SessionStore:
             'commit or the development build.'
         )
       clean[_BUILD] = build
-    if pytorch and clean['device'] != launcher.LOCAL_DEVICE_ID:
-      raise ValueError(f'{where}: a PyTorch model runs on this computer only.')
+    if in_place and clean['device'] != launcher.LOCAL_DEVICE_ID:
+      raise ValueError(
+          f'{where}: a {clean["runtime"]} model runs on this computer only.'
+      )
     if clean['backend'] not in ('CPU', 'GPU'):
       raise ValueError(f'{where}: the backend must be CPU or GPU.')
     try:
@@ -1265,7 +1276,7 @@ class SessionStore:
         except ValueError as error:
           raise ValueError(f'{where}: {error}') from None
         clean[key] = value
-    if pytorch:
+    if clean['runtime'] == model_store.PYTORCH:
       # A PyTorch run always captures its anchors; an `observe` posted
       # off is ignored.
       clean['observe'] = options.OBSERVE_ANCHORS

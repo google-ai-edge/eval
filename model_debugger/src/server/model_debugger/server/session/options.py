@@ -261,12 +261,18 @@ def context_length(run: dict[str, Any]) -> int:
     return DEFAULT_CONTEXT_LENGTH
   if not (text.isascii() and text.isdigit()) or int(text) > INT32_MAX:
     raise ValueError('The context length must be a positive whole number.')
-  if int(text) < MIN_CONTEXT_LENGTH:
+  # The floor is Gemma 4's on LiteRT-LM and PyTorch; an external runtime's
+  # runner refuses what its model cannot hold itself, though 0 is never valid.
+  known = (run.get('runtime') or 'LiteRT-LM') in ('LiteRT-LM', 'PyTorch')
+  value = int(text)
+  if known and value < MIN_CONTEXT_LENGTH:
     raise ValueError(
         f'The context length must be at least {MIN_CONTEXT_LENGTH}: '
         'Gemma 4 on the CPU does not load with a shorter one.'
     )
-  return int(text)
+  if not known and value < 1:
+    raise ValueError('The context length must be a positive whole number.')
+  return value
 
 
 def chat_maximums(run: dict[str, Any]) -> dict[str, Any]:

@@ -132,6 +132,24 @@ _PYTORCH_RUNNER = flags.DEFINE_string(
     f'would split it (default: {_PYTORCH_RUNNER_IN_PROJECT}, in a checkout); '
     "'' for none",
 )
+_EXTERNAL_RUNNER = flags.DEFINE_string(
+    'external_runner',
+    None,
+    'the command that runs a runner of another runtime on this computer, as '
+    'a shell would split it: it serves the runner protocol and reads its '
+    'model in place, given --model_dir as the PyTorch runner is',
+)
+_EXTERNAL_RUNTIME = flags.DEFINE_string(
+    'external_runtime',
+    'External',
+    "the name of the external runner's runtime, as the UI shows it",
+)
+_EXTERNAL_MODEL = flags.DEFINE_multi_string(
+    'external_model',
+    [],
+    'a model directory of this computer that the external runner runs, '
+    'offered among the models on the server; repeat it for more',
+)
 # The levels of the runners' output --runner_log names.
 _RUNNER_LOG_LEVELS = types.MappingProxyType({
     'info': python_logging.INFO,
@@ -329,6 +347,34 @@ def flag_problems() -> list[str]:
         repr(_PYTORCH_RUNNER.value),
         _command_problem(_PYTORCH_RUNNER.value),
     )
+  if _EXTERNAL_RUNNER.value is not None:
+    check(
+        'external_runner',
+        repr(_EXTERNAL_RUNNER.value),
+        _command_problem(_EXTERNAL_RUNNER.value),
+    )
+  try:
+    server_lib.runner_builds.validate_external_runtime(_EXTERNAL_RUNTIME.value)
+  except ValueError:
+    check(
+        'external_runtime',
+        repr(_EXTERNAL_RUNTIME.value),
+        'not a name of its own',
+    )
+  for model in _EXTERNAL_MODEL.value:
+    check(
+        'external_model',
+        model,
+        _directory_problem(pathlib.Path(model).expanduser()),
+    )
+  has_external_runner = False
+  if _EXTERNAL_RUNNER.value is not None:
+    try:
+      has_external_runner = bool(_expand_command(_EXTERNAL_RUNNER.value))
+    except ValueError:
+      has_external_runner = True
+  if _EXTERNAL_MODEL.value and not has_external_runner:
+    check('external_model', _EXTERNAL_MODEL.value[0], 'needs --external_runner')
   # The default needs not be there: src/runner's cli:keep makes it.
   if flags.FLAGS['kept_builds'].present:
     check(
@@ -358,6 +404,25 @@ def _parse_flags(argv: list[str]) -> list[str]:
     return flags.FLAGS(argv)
   except flags.Error as error:
     raise _fail(str(error)) from None
+
+
+def _expand_command(text: str | None) -> tuple[str, ...] | None:
+  """Splits a runner command and expands a leading `~` in its program path.
+
+  Args:
+    text: Shell-formatted runner command, or None.
+
+  Returns:
+    The split command tuple, or None when `text` is None or empty.
+  """
+  if not text:
+    return None
+  words = shlex.split(text)
+  if not words:
+    return None
+  if '/' in words[0]:
+    words[0] = str(pathlib.Path(words[0]).expanduser())
+  return tuple(words)
 
 
 def main(argv: Sequence[str]) -> None:
@@ -403,6 +468,11 @@ def main(argv: Sequence[str]) -> None:
         host=_HOST.value,
         check_host=_CHECK_HOST,
         android_app=android_app,
+        external_runner=_expand_command(_EXTERNAL_RUNNER.value),
+        external_runtime=_EXTERNAL_RUNTIME.value,
+        external_models=[
+            pathlib.Path(model).expanduser() for model in _EXTERNAL_MODEL.value
+        ],
     )
   except server_lib.PortInUseError as error:
     # The reason alone, on stderr, and exit status 1: no traceback.

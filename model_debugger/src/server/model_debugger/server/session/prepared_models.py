@@ -469,7 +469,25 @@ class PreparedModels:
     sides, models = {}, {}
     paired: list[counterparts.Counterpart] = []
     for run in record['runs']:
-      if run.get('runtime') == model_store.PYTORCH:
+      runtime = run.get('runtime') or model_store.LITERT_LM
+      if runtime == model_store.PYTORCH:
+        continue
+      if runtime != model_store.LITERT_LM:
+        try:
+          model = self._models.get(run.get('artifact', ''))
+        except _UNREADABLE as error:
+          return (
+              tensor_analysis.nothing(
+                  tensor_analysis.MODEL_UNREADABLE,
+                  f'The points the {run["id"]} side observes cannot be '
+                  f'read from its model: {errors.message(error)}',
+              ),
+              [],
+          )
+        sides[run['id']] = tensor_analysis.Side(
+            model.sha256, (), runtime=model.runtime
+        )
+        models[run['id']] = model
         continue
       try:
         model = self._models.get(run.get('artifact', ''))

@@ -136,8 +136,13 @@ class Side:
       self.info = info
     reported = info.runtime.version
     chosen = self.build
-    pytorch = info.runtime.name == runner_pb2.RuntimeInfo.PYTORCH
-    if pytorch != (chosen == runner_builds.PYTORCH):
+    kinds = {
+        runner_pb2.RuntimeInfo.PYTORCH: runner_builds.PYTORCH,
+        runner_pb2.RuntimeInfo.EXTERNAL: runner_builds.EXTERNAL,
+    }
+    in_place = (runner_builds.PYTORCH, runner_builds.EXTERNAL)
+    expected = chosen if chosen in in_place else None
+    if kinds.get(info.runtime.name) != expected:
       name = runner_pb2.RuntimeInfo.Name.Name(info.runtime.name)
       raise RuntimeError(
           f'{self.device.name} runs a runner of {name}, which is not '
@@ -145,7 +150,7 @@ class Side:
       )
     if (
         chosen
-        and chosen not in (runner_builds.DEVELOPMENT, runner_builds.PYTORCH)
+        and chosen not in (runner_builds.DEVELOPMENT, *in_place)
         and reported != chosen
     ):
       # Only this computer launches the build chosen; elsewhere the

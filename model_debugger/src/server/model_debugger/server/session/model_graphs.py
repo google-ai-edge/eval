@@ -323,6 +323,12 @@ class ModelGraphs:
 
   def _state(self, model: model_store.Model) -> State:
     """Returns the current graph state of a resolved model."""
+    if model.runtime not in (model_store.LITERT_LM, model_store.PYTORCH):
+      # The external runner's model: this server converts no graph of it.
+      return State(
+          UNAVAILABLE,
+          text=f'This server shows no graph of a {model.runtime} model.',
+      )
     if model.runtime == model_store.PYTORCH:
       manifest = self._manifest(model)
       if manifest is not None:
@@ -388,6 +394,11 @@ class ModelGraphs:
     if state.status == COMPLETED:
       facts = self._read(model, state.manifest)
       return Layers(facts.layer_stems.stems, facts.layer_groups)
+    if state.status == UNAVAILABLE and model.runtime != model_store.PYTORCH:
+      return Layers(
+          None,
+          reason=f'is not kept for a {model.runtime} model',
+      )
     return Layers(
         None,
         reason={
@@ -704,6 +715,8 @@ class ModelGraphs:
           f'The architecture of {model.name} is found in its graph, '
           f'which failed to convert: {state.error}'
       )
+    if state.status == UNAVAILABLE and model.runtime != model_store.PYTORCH:
+      return None, state.text
     if state.status != COMPLETED:
       return None, (
           f'The architecture of {model.name} is found in its graph, '
