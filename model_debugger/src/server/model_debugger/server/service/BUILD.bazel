@@ -175,6 +175,8 @@ py_library(
         ":tap_view",
         "//model_debugger/server/analysis:tensor_analysis",
         "//model_debugger/server/runner:launcher",
+        "//model_debugger/server/runner:runner_builder",
+        "//model_debugger/server/runner:runner_builds",
         "//model_debugger/server/session:anchor_points",
         "//model_debugger/server/session:capture_store",
         "//model_debugger/server/session:hf_models",
