@@ -57,6 +57,10 @@ from model_debugger.server.tap import tflite_schema_generated as tflite
 
 # A Hugging Face model directory's tokenizer, as transformers loads it.
 TOKENIZER_JSON = 'tokenizer.json'
+# A SentencePiece model file in an external model directory.
+SENTENCEPIECE_MODEL = 'tokenizer.model'
+# An external model directory's manifest, which may name its SentencePiece file.
+MANIFEST_JSON = 'manifest.json'
 # The sources of a vocabulary, as `vocabulary['source']` names them.
 SENTENCEPIECE_SECTION = 'SentencePiece section'
 HF_TOKENIZER_SECTION = 'Hugging Face tokenizer section'
@@ -164,7 +168,8 @@ def pieces(path: pathlib.Path) -> tuple[bytes, ...] | None:
   """
   try:
     if path.is_dir():
-      return tuple(tokenizer_json_pieces((path / TOKENIZER_JSON).read_bytes()))
+      found = _directory_pieces(path)
+      return None if found is None else tuple(found[0])
     with litertlm_file.mapped(path) as file:
       found = _litertlm_pieces(file, path)
     return None if found is None else tuple(found[0])
@@ -232,14 +237,62 @@ def _inflated(data: bytes) -> bytes:
   return text
 
 
+def _directory_sentencepiece(path: pathlib.Path) -> pathlib.Path | None:
+  """Returns a SentencePiece model file inside `path` or named by manifest.
+
+  Args:
+    path: Local model directory to inspect.
+
+  Returns:
+    Path to the SentencePiece model file, or None if neither `tokenizer.model`
+    nor a valid manifest `"tokenizer"` entry points to an existing file.
+  """
+  direct = path / SENTENCEPIECE_MODEL
+  if direct.is_file():
+    return direct
+  manifest_path = path / MANIFEST_JSON
+  if not manifest_path.is_file():
+    return None
+  try:
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+  except (OSError, ValueError):
+    return None
+  raw = manifest.get('tokenizer') if isinstance(manifest, dict) else None
+  if not isinstance(raw, str) or not raw or '\x00' in raw or '\\' in raw:
+    return None
+  candidate = pathlib.Path(raw)
+  if candidate.is_absolute() or '..' in candidate.parts:
+    return None
+  candidate = path / candidate
+  return candidate if candidate.is_file() else None
+
+
+def _directory_pieces(path: pathlib.Path) -> tuple[list[bytes], str] | None:
+  """Returns a model directory's tokenizer pieces and source name.
+
+  Args:
+    path: Local model directory to inspect.
+
+  Returns:
+    A `(pieces, source_name)` tuple from `tokenizer.json` or SentencePiece, or
+    None if no supported tokenizer file is found in `path`.
+  """
+  tok_json = path / TOKENIZER_JSON
+  if tok_json.is_file():
+    return tokenizer_json_pieces(tok_json.read_bytes()), TOKENIZER_JSON
+  sp_path = _directory_sentencepiece(path)
+  if sp_path is not None:
+    return sentencepiece_pieces(sp_path.read_bytes()), sp_path.name
+  return None
+
+
 def _directory_vocabulary(path: pathlib.Path) -> dict[str, Any] | None:
   try:
-    text = (path / TOKENIZER_JSON).read_bytes()
-    token_pieces = tokenizer_json_pieces(text)
+    found = _directory_pieces(path)
   except (OSError, ValueError) as error:
     logging.warning('The tokenizer of %s cannot be read: %s', path, error)
     return None
-  return _vocabulary(token_pieces, TOKENIZER_JSON)
+  return None if found is None else _vocabulary(*found)
 
 
 def _varint(data: bytes, at: int) -> tuple[int, int]:

@@ -322,6 +322,37 @@ class RunnerBuildsTest(absltest.TestCase):
     ):
       self._builds().command(runner_builds.EXTERNAL)
 
+  def test_multiple_external_runners_get_distinct_build_ids(self):
+    """Two external runtimes are listed under distinct external:<runtime> ids."""
+    runner_a = self.tmp_path / 'runner_a'
+    runner_b = self.tmp_path / 'runner_b'
+    for r in (runner_a, runner_b):
+      r.write_text('#!/bin/sh\n')
+      r.chmod(0o755)
+    builds = runner_builds.RunnerBuilds(
+        None,
+        None,
+        external_runners={
+            'RuntimeA': (str(runner_a),),
+            'RuntimeB': (str(runner_b), '--b'),
+        },
+    )
+    listed = builds.list()
+    self.assertEqual(
+        [(b.id, b.runtime, b.label) for b in listed],
+        [
+            ('external:RuntimeA', 'RuntimeA', 'RuntimeA runner'),
+            ('external:RuntimeB', 'RuntimeB', 'RuntimeB runner'),
+        ],
+    )
+    self.assertEqual(builds.external_runtimes, ('RuntimeA', 'RuntimeB'))
+    self.assertEqual(builds.command('external:RuntimeA'), (str(runner_a),))
+    self.assertEqual(
+        builds.command('external:RuntimeB'), (str(runner_b), '--b')
+    )
+    with self.assertRaises(runner_builds.NotThereError):
+      builds.command(runner_builds.EXTERNAL)
+
 
 if __name__ == '__main__':
   test_main.main()

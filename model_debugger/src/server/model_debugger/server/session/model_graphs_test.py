@@ -871,6 +871,66 @@ class PyTorchGraphsTest(absltest.TestCase):
     )
     self.assertIsNone(self.graphs.architecture(external)['architecture'])
 
+  def test_external_runtime_architecture_skeleton_persists_and_merges(self):
+    """Exported architecture skeletons persist and merge bindings across turns."""
+    external_dir = self.root / 'external_arch_model'
+    external_dir.mkdir()
+    (external_dir / 'manifest.json').write_text('{}', encoding='utf-8')
+    external = self.world.models.add_local_directory(
+        external_dir, 'ExternalRuntime'
+    )
+    source = {'session': 's1', 'turn': 1, 'side': 'ref'}
+    skeleton = {
+        'id': 'custom_arch',
+        'name': 'Custom Arch',
+        'layers': 2,
+        'blocks': [],
+    }
+
+    def _write_export(name: str, sig: str, node_id: str) -> pathlib.Path:
+      path = self.root / f'{name}.json.gz'
+      path.write_bytes(
+          gzip.compress(
+              json.dumps({
+                  'format': 1,
+                  'graphs': [{
+                      'id': sig,
+                      'nodes': [{
+                          'id': node_id,
+                          'label': 'ADD',
+                          'namespace': 'layer_0',
+                          'outputsMetadata': [],
+                      }],
+                  }],
+                  'steps': {sig: 1},
+                  'modules': {},
+                  'seconds': 0.1,
+                  'architecture': {
+                      'architecture': {'id': 'custom_arch', 'name': 'Custom'},
+                      'skeleton': skeleton,
+                      'bindings': {sig: {'layers': {'0': node_id}}},
+                  },
+              }).encode()
+          )
+      )
+      return path
+
+    self.assertEqual(
+        self.graphs.exported(
+            external.artifact, _write_export('t1', 'decode', 'n0'), source
+        ),
+        ['decode'],
+    )
+    self.assertEqual(
+        self.graphs.exported(
+            external.artifact, _write_export('t2', 'prefill', 'n1'), source
+        ),
+        ['prefill'],
+    )
+    arch = self.graphs.architecture(external)
+    self.assertEqual(arch['architecture']['id'], 'custom_arch')
+    self.assertEqual(set(arch['bindings']), {'decode', 'prefill'})
+
 
 if __name__ == '__main__':
   test_main.main()

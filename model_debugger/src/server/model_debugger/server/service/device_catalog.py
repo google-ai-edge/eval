@@ -409,7 +409,7 @@ class DeviceCatalog:
         build.id == runner_builds.PYTORCH and build.available
         for build in builds
     )
-    external = next((b for b in builds if b.id == runner_builds.EXTERNAL), None)
+    externals = [b for b in builds if runner_builds.is_external(b.id)]
     if available:
       reason = ''
     else:
@@ -428,13 +428,13 @@ class DeviceCatalog:
             runtime=model_store.PYTORCH,
         ),
     ]
-    if external is not None:
+    for external in externals:
       runtimes.append(
           runtime_capability(
               external.available,
               external.reason,
               self._model_servers.reported(
-                  launcher.LOCAL_DEVICE_ID, runner_builds.EXTERNAL
+                  launcher.LOCAL_DEVICE_ID, external.id
               ),
               runtime=external.runtime,
           )

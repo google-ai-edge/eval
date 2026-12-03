@@ -746,6 +746,17 @@ def layout(observed: Observed) -> Layout:
           sides['ref'].places.values()
       )
   )
+  both_external = all(
+      sides[side].runtime not in (LITERT_LM, PYTORCH)
+      for side in capture_index.SIDES
+  )
+  shared_external_places = bool(
+      both_external
+      and (
+          set(itertools.chain.from_iterable(sides['ref'].places.values()))
+          & set(itertools.chain.from_iterable(sides['target'].places.values()))
+      )
+  )
   cross = pairing in (comparability.BY_ANCHORS, comparability.NOT_PAIRED)
   by_hand = False
   if cross:
@@ -753,7 +764,7 @@ def layout(observed: Observed) -> Layout:
     if pairing == comparability.NOT_PAIRED:
       if has_manual:
         by_hand = True
-      else:
+      elif not shared_external_places:
         return dataclasses.replace(
             empty,
             reason=metrics.reason(

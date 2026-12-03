@@ -25,7 +25,7 @@ starts.
 """
 
 import atexit
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import errno
 import pathlib
@@ -137,6 +137,8 @@ class Server:
       external_runner: tuple[str, ...] | None = None,
       external_runtime: str = '',
       external_models: Sequence[pathlib.Path] = (),
+      external_runners: Mapping[str, tuple[str, ...]] | None = None,
+      local_models: Sequence[tuple[pathlib.Path, str]] = (),
   ) -> 'Server':
     """Binds the port and opens the service; accepts nothing until wait().
 
@@ -184,11 +186,16 @@ class Server:
         pytorch_setup,
         external_runner,
         external_runtime,
+        external_runners=external_runners,
     )
     if external_models and not builds.external_runtime:
       raise ValueError(
           'External models require external_runner to be configured.'
       )
+    all_local_models = [
+        *[(path, builds.external_runtime) for path in external_models],
+        *local_models,
+    ]
     listener = _listen(host, port)
     try:
       service = server_service.ServerService.create(
@@ -199,9 +206,7 @@ class Server:
           hosts=(
               (*server_service.LOOPBACK_HOSTS, host) if check_host else None
           ),
-          local_models=[
-              (path, builds.external_runtime) for path in external_models
-          ],
+          local_models=all_local_models,
       )
     except BaseException:
       listener.close()

@@ -1367,6 +1367,48 @@ class TensorAnalysisTest(absltest.TestCase):
     self.assertEqual(places.layers, (0,))
     self.assertEqual(places.anchors, (anchor,))
 
+  def test_two_external_runtimes_pair_on_shared_anchor_places(self):
+    """Two external runtimes with matching (layer, anchor) places auto-pair."""
+    point = tap_scan.Point(
+        id='decode:blocks.0.query',
+        signature='decode',
+        subgraph=0,
+        op=0,
+        output=0,
+        tensor=-1,
+        tensor_name='blocks.0.query',
+        shape=(1, 1, 8),
+        dtype='FLOAT32',
+        operator='',
+        output_name=None,
+        context_axes=(),
+        reason='',
+        layer=0,
+    )
+    observed = ta.Observed({
+        'ref': ta.Side(
+            _SHA,
+            (point,),
+            runtime='ExternalA',
+            places={point.id: ((0, 'query'),)},
+            labels={'query': 'query'},
+            keys={point.id: 'post_blocks.0.query'},
+        ),
+        'target': ta.Side(
+            'cd' * 32,
+            (point,),
+            runtime='ExternalB',
+            places={point.id: ((0, 'query'),)},
+            labels={'query': 'query'},
+            keys={point.id: 'post_blocks.0.query'},
+        ),
+    })
+    places = ta.layout(observed)
+    self.assertIsNone(places.reason)
+    self.assertTrue(places.cross)
+    self.assertEqual(places.layers, (0,))
+    self.assertEqual(places.anchors, ('query',))
+
 
 if __name__ == '__main__':
   test_main.main()

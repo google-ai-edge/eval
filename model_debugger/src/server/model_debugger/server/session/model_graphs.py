@@ -162,6 +162,8 @@ _CONVERTED = 'converted.json'
 # The layout of a PyTorch model's kept graph; its modules' classes.
 _PYTORCH_LAYOUT = 1
 _MODULES = 'modules.json'
+# Optional architecture skeleton and bindings exported by an external runner.
+_ARCHITECTURE = 'architecture.json'
 # How often a conversion that waits for another looks whether it is stopped.
 _WAIT_SECONDS = 0.25
 # How long close() waits for a conversion to end once told to stop; it
@@ -757,6 +759,9 @@ class ModelGraphs:
     if model.runtime == model_store.PYTORCH:
       return self._bound_pytorch(model, manifest)
     if model.runtime != model_store.LITERT_LM:
+      arch_path = self._directory / model.sha256 / _ARCHITECTURE
+      if arch_path.is_file():
+        return json_file.read_json(arch_path)
       return {
           'architecture': None,
           'family': None,
@@ -941,9 +946,11 @@ class ModelGraphs:
       kept = {} if manifest is None else manifest['signatures']
       have = {entry['name'] for entry in kept}
       with gzip.open(path, 'rt', encoding='utf-8') as file:
-        exported = pytorch_graph.read(json.load(file))
+        raw = json.load(file)
+      exported = pytorch_graph.read(raw)
+      raw_arch = raw.get('architecture') if isinstance(raw, dict) else None
       new = [name for name in exported.graphs if name not in have]
-      if not new:
+      if not new and not isinstance(raw_arch, dict):
         return []
       directory = self._directory / model.sha256
       pending = self._directory / (workspace.PENDING + uuid.uuid4().hex)
@@ -960,6 +967,26 @@ class ModelGraphs:
         )
         modules.update(exported.modules)
         json_file.write_json(pending / _MODULES, modules)
+        prev_arch_path = directory / _ARCHITECTURE
+        prev_arch = (
+            json_file.read_json(prev_arch_path)
+            if manifest is not None and prev_arch_path.is_file()
+            else None
+        )
+        if isinstance(raw_arch, dict):
+          merged_arch = dict(raw_arch)
+          if isinstance(prev_arch, dict):
+            prev_bindings = prev_arch.get('bindings')
+            raw_bindings = raw_arch.get('bindings')
+            merged_bindings = (
+                dict(prev_bindings) if isinstance(prev_bindings, dict) else {}
+            )
+            if isinstance(raw_bindings, dict):
+              merged_bindings.update(raw_bindings)
+            merged_arch['bindings'] = merged_bindings
+          json_file.write_json(pending / _ARCHITECTURE, merged_arch)
+        elif prev_arch is not None:
+          json_file.write_json(pending / _ARCHITECTURE, prev_arch)
         op_fn = (
             pytorch_graph.operators
             if model.runtime == model_store.PYTORCH

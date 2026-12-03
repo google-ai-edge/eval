@@ -159,7 +159,7 @@ class LocalLauncher(launcher.Launcher):
         RunnerBuilds.runner), or its runner did not say its port.
     """
     command = [*self._builds.command(build), '--listen', '127.0.0.1:0']
-    if build in (runner_builds.PYTORCH, runner_builds.EXTERNAL):
+    if runner_builds.is_in_place(build):
       if model_dir is None:
         raise RuntimeError(f'This runner needs its model: {build!r}.')
       command += ['--model_dir', str(model_dir)]

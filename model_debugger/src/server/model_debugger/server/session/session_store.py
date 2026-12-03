@@ -1240,13 +1240,17 @@ class SessionStore:
     build = _text(run.get(_BUILD) or '', f'{where} runner version')
     # A runtime that reads its model in place has one runner build.
     in_place = clean['runtime'] != model_store.LITERT_LM
-    expected = (
-        runner_builds.PYTORCH
-        if clean['runtime'] == model_store.PYTORCH
-        else runner_builds.EXTERNAL
-    )
-    if in_place and build != expected:
-      raise ValueError(f'{where}: choose the {clean["runtime"]} runner.')
+    if in_place:
+      allowed = (
+          (runner_builds.PYTORCH,)
+          if clean['runtime'] == model_store.PYTORCH
+          else (
+              runner_builds.EXTERNAL,
+              runner_builds.external_id(clean['runtime']),
+          )
+      )
+      if build not in allowed:
+        raise ValueError(f'{where}: choose the {clean["runtime"]} runner.')
     if build:
       if (
           not in_place

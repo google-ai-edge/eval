@@ -32,6 +32,7 @@ when it runs: its side then checks the commit (session/side.py).
 # class body would name if annotations were evaluated on definition.
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import datetime
 import hashlib
@@ -50,6 +51,25 @@ PYTORCH = 'pytorch'
 # knows only by the command that runs it and the runtime name it was given
 # (RunnerBuilds). Like the PyTorch runner, it reads its model in place.
 EXTERNAL = 'external'
+
+
+def external_id(runtime: str) -> str:
+  """The build id of an external runner hosting `runtime`."""
+  return f'{EXTERNAL}:{runtime}'
+
+
+def is_external(build_id: str | None) -> bool:
+  """Whether `build_id` names an external runner build."""
+  return build_id == EXTERNAL or (
+      isinstance(build_id, str) and build_id.startswith(f'{EXTERNAL}:')
+  )
+
+
+def is_in_place(build_id: str | None) -> bool:
+  """Whether `build_id` reads its model in place (--model_dir)."""
+  return build_id == PYTORCH or is_external(build_id)
+
+
 # The runtimes a build hosts, as the UI names them.
 LITERT_LM = 'LiteRT-LM'
 PYTORCH_RUNTIME = 'PyTorch'
@@ -151,7 +171,7 @@ class Build:
     """What the user knows it by; unique among the builds listed."""
     if self.id == PYTORCH:
       return 'PyTorch runner'
-    if self.id == EXTERNAL:
+    if is_external(self.id):
       return f'{self.runtime} runner'
     if self.id == DEVELOPMENT:
       return 'Development build · ' + (
@@ -198,6 +218,7 @@ class RunnerBuilds:
       pytorch_setup: str = '',
       external: tuple[str, ...] | None = None,
       external_runtime: str = '',
+      external_runners: Mapping[str, tuple[str, ...]] | None = None,
   ) -> None:
     """Lists the builds kept in `kept` and the runner `development`.
 
@@ -212,24 +233,41 @@ class RunnerBuilds:
         external: The command that runs the external runner, or None for none.
         external_runtime: The name of the runtime it hosts, as the UI shows it
           and models and runs record it; required with `external`.
+        external_runners: Additional external runners, keyed by runtime name.
 
     Raises:
-        ValueError: `external` comes without a runtime name, or with one of the
-          runtimes this server knows itself.
+        ValueError: An external runner comes without a runtime name, or with one
+          of the runtimes this server knows itself, or duplicates another.
     """
     self._kept = kept
     self._development = development
     self._pytorch = tuple(pytorch) if pytorch else None
     self._pytorch_setup = pytorch_setup
-    self._external = tuple(external) if external else None
-    self._external_runtime = (
-        validate_external_runtime(external_runtime) if self._external else ''
-    )
+    self._externals: dict[str, tuple[str, ...]] = {}
+    if external:
+      runtime_name = validate_external_runtime(external_runtime)
+      self._externals[runtime_name] = tuple(external)
+    for runtime_name, command in (external_runners or {}).items():
+      runtime_name = validate_external_runtime(runtime_name)
+      if runtime_name in self._externals:
+        raise ValueError(
+            f'Duplicate external runner for runtime {runtime_name!r}.'
+        )
+      if not command:
+        raise ValueError(
+            f'External runner command for {runtime_name!r} must not be empty.'
+        )
+      self._externals[runtime_name] = tuple(command)
 
   @property
   def external_runtime(self) -> str:
-    """The external runner's runtime name; '' when there is none."""
-    return self._external_runtime
+    """The first external runner's runtime name; '' when there is none."""
+    return next(iter(self._externals), '')
+
+  @property
+  def external_runtimes(self) -> tuple[str, ...]:
+    """Every registered external runner's runtime name."""
+    return tuple(self._externals)
 
   @property
   def kept_directory(self) -> pathlib.Path | None:
@@ -280,21 +318,22 @@ class RunnerBuilds:
               command=self._pytorch,
           )
       )
-    if self._external is not None:
+    single = len(self._externals) == 1
+    for runtime_name, command in self._externals.items():
       reason = ''
-      if shutil.which(self._external[0]) is None:
-        reason = f'{self._external[0]} is not there'
+      if shutil.which(command[0]) is None:
+        reason = f'{command[0]} is not there'
       builds.append(
           Build(
-              EXTERNAL,
-              pathlib.Path(self._external[0]),
+              EXTERNAL if single else external_id(runtime_name),
+              pathlib.Path(command[0]),
               commit='',
               commit_date='',
               cl='',
               sha256={},
               reason=reason,
-              runtime=self._external_runtime,
-              command=self._external,
+              runtime=runtime_name,
+              command=command,
           )
       )
     return builds
@@ -319,16 +358,30 @@ class RunnerBuilds:
       if not build.available:
         raise RuntimeError(f'{build.label} cannot be launched: {build.reason}.')
       return self._pytorch
-    if build_id == EXTERNAL:
-      if self._external is None:
+    if is_external(build_id):
+      if not self._externals:
         raise NotThereError(
             'This server runs no external runner',
             'start it with --external_runner',
         )
-      build = next(b for b in self.list() if b.id == EXTERNAL)
+      if build_id == EXTERNAL:
+        if len(self._externals) != 1:
+          raise NotThereError(
+              'This server runs multiple external runners',
+              'choose the build for a specific external runtime',
+          )
+        runtime_name = next(iter(self._externals))
+      else:
+        runtime_name = build_id.split(':', 1)[1]
+        if runtime_name not in self._externals:
+          raise NotThereError(
+              f'This server runs no {runtime_name} runner',
+              'start it with --external_runner',
+          )
+      build = next(b for b in self.list() if b.runtime == runtime_name)
       if not build.available:
         raise RuntimeError(f'{build.label} cannot be launched: {build.reason}.')
-      return self._external
+      return self._externals[runtime_name]
     return (str(self.runner(build_id)),)
 
   def runner(self, build_id: str | None) -> pathlib.Path:
