@@ -169,6 +169,7 @@ _FINISH_REASONS = {
 _RUNTIME_NAMES = {
     runner_pb2.RuntimeInfo.LITERT_LM: 'LiteRT-LM',
     runner_pb2.RuntimeInfo.PYTORCH: 'PyTorch',
+    runner_pb2.RuntimeInfo.EXTERNAL: 'External',
 }
 _PHASES = {
     runner_pb2.FedToken.PREFILL: 'prefill',
@@ -195,6 +196,11 @@ def anchor_key(layer: int, anchor: str) -> str:
 def module_key(module: str, edge: str) -> str:
   """The key of a PyTorch runner's tensor of a module asked for."""
   return f'{MODULE_PREFIX}{module}_{edge}'
+
+
+def is_kv_key(key: str) -> bool:
+  """Whether a tensor key names a KV cache snapshot."""
+  return _KV_KEY.fullmatch(key) is not None
 
 
 class RejectedError(Exception):
@@ -413,6 +419,7 @@ def side_entry(
     load: runner_pb2.LoadRequest,
     chat: runner_pb2.CreateChatRequest,
     loaded: runner_pb2.LoadResponse,
+    runtime_name: str = '',
 ) -> dict[str, Any]:
   """Returns the fixed facts of one side of a chat, as index.json keeps them.
 
@@ -426,6 +433,8 @@ def side_entry(
       load: The side's Load request.
       chat: The side's CreateChat request.
       loaded: What the side's runner answered Load with.
+      runtime_name: The runtime's name, as the side's model records it; '' for
+        the name of the runtime the runner reports.
   """
   stop_tokens = []
   for token in loaded.stop_tokens:
@@ -440,7 +449,9 @@ def side_entry(
           'size': model_size,
       },
       'runtime': {
-          'name': _RUNTIME_NAMES.get(info.runtime.name, 'LiteRT-LM'),
+          'name': (
+              runtime_name or _RUNTIME_NAMES.get(info.runtime.name, 'LiteRT-LM')
+          ),
           'version': info.runtime.version,
       },
       'host': json_format.MessageToDict(

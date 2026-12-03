@@ -1156,6 +1156,160 @@ class TensorAnalysisTest(absltest.TestCase):
         ta.layout(self._cross_observed(places={})).reason['side'], 'target'
     )
 
+  def _external_capture(self, target_sha=_SHA, with_taps=True, name='external'):
+    """A 2-side external-runtime capture with optional extra post_* taps."""
+    root = self.tmp_path / name
+    root.mkdir()
+    index = fixtures.capture(
+        root,
+        [(' '.join(['w'] * 6), ['a', 'b'], True)],
+        target_seed=1,
+        observe=False,
+    )
+    index.sides['ref']['runtime'] = {'name': 'External', 'version': '1'}
+    index.sides['target']['runtime'] = {'name': 'External', 'version': '1'}
+    index.sides['target']['model']['sha256'] = target_sha
+    turn = index.turn(1)
+    # TinyChat fixture writes post_activations on decode steps; strip it so
+    # the fixture holds only logits, KV cache, and whatever taps we add.
+    for side in capture_index.SIDES:
+      for forward in turn['sides'][side]['forwards']:
+        forward['tensors'].pop('post_activations', None)
+    if not with_taps:
+      return index
+    for side in capture_index.SIDES:
+      entry = turn['sides'][side]
+      directory = index.root / entry['dir']
+      offset = 0.0 if side == 'ref' else 0.25
+      for forward in entry['forwards']:
+        sig = forward['signature']
+        step = forward['step']
+        rows = forward['rows']
+        for key, metadata in (
+            ('post_unit.step.0.tap_a', {}),
+            (
+                'post_layer_2.step.0.tap_b',
+                {'layer': '2', 'anchor': 'layer.step.0.tap_b'},
+            ),
+        ):
+          values = (
+              np.arange(rows * 6, dtype=np.float32).reshape(1, rows, 6) + offset
+          )
+          filename = f'{sig}_{key}_step_{step}.safetensors'
+          save_file(
+              {key: values},
+              directory / filename,
+              metadata={'signature': sig, 'step': str(step), **metadata},
+          )
+          forward['tensors'][key] = filename
+    return index
+
+  def test_captured_observed_discovers_and_compares_external_taps(self):
+    """External-runtime post_* taps compare on prefill and decode stages."""
+    index = self._external_capture(target_sha='cd' * 32)
+    observed = ta.captured_observed(index)
+    self.assertIsNotNone(observed)
+    self.assertIsNone(observed.reason)
+
+    places = ta.layout(observed)
+    self.assertIsNone(places.reason)
+    self.assertEqual(places.layers, (0, 2))
+    self.assertEqual(
+        places.anchors, ('unit.step.0.tap_a', 'layer.step.0.tap_b')
+    )
+    self.assertEqual(places.defaults, frozenset(places.anchors))
+
+    for stage_name in ('prefill', 'decode'):
+      self.assertEqual(ta.availability(index, 1, stage_name, observed), [])
+      found = ta.stage(index, 1, stage_name, observed, None)
+      self.assertNotEmpty(found.cells)
+      for located in found.cells:
+        self.assertEqual(located.status, metrics.OK, located.reasons)
+        self.assertEqual(located.shape, [6])
+        self.assertAlmostEqual(located.metrics['max_abs'], 0.25, places=5)
+      answer = ta.analysis(found)
+      self.assertEqual(answer['layers'], [0, 2])
+      self.assertTrue(all(p['graph_node'] is None for p in answer['points']))
+      ranged = ta.tensor_range(
+          found, found.start, found.end, 4, None, 'mean', None
+      )
+      self.assertLen(ranged['rows'], 2)
+      inspected = ta.tensor(found.cells[0])
+      self.assertTrue(inspected['comparable'])
+      self.assertLen(inspected['channels'], 6)
+      self.assertAlmostEqual(inspected['channels'][0]['delta'], 0.25, places=5)
+
+  def test_captured_observed_returns_none_when_unused(self):
+    """LiteRT-LM captures and untapped external captures return None."""
+    litert = self._capture()
+    self.assertIsNone(ta.captured_observed(litert))
+    # Explicit empty runtime name falls back to LiteRT-LM, not external.
+    for side in capture_index.SIDES:
+      litert.sides[side]['runtime'] = {'name': ''}
+    self.assertIsNone(ta.captured_observed(litert))
+    untapped = self._external_capture(with_taps=False)
+    self.assertIsNone(ta.captured_observed(untapped))
+
+  def test_captured_observed_handles_non_ascii_layer_and_target_only_or_divergent_places(
+      self,
+  ):
+    """Non-ASCII layer digit defaults to 0; target-only/divergent taps do not crash."""
+    index = self._external_capture(target_sha='cd' * 32, with_taps=False)
+    turn = index.turn(1)
+    for side in capture_index.SIDES:
+      entry = turn['sides'][side]
+      directory = index.root / entry['dir']
+      for forward in entry['forwards']:
+        sig = forward['signature']
+        step = forward['step']
+        rows = forward['rows']
+        values = np.ones((1, rows, 4), dtype=np.float32)
+        # Same point_id with different anchor metadata on ref vs target,
+        # plus a non-ASCII digit ('²') in layer metadata.
+        shared_key = 'post_shared'
+        shared_file = f'{sig}_{shared_key}_step_{step}.safetensors'
+        save_file(
+            {shared_key: values},
+            directory / shared_file,
+            metadata={
+                'signature': sig,
+                'step': str(step),
+                'layer': '²',
+                'anchor': 'ref_anchor' if side == 'ref' else 'target_anchor',
+            },
+        )
+        forward['tensors'][shared_key] = shared_file
+        if side == 'target':
+          only_key = 'post_target_only'
+          only_file = f'{sig}_{only_key}_step_{step}.safetensors'
+          save_file(
+              {only_key: values},
+              directory / only_file,
+              metadata={
+                  'signature': sig,
+                  'step': str(step),
+                  'layer': '0',
+                  'anchor': 'target_only_anchor',
+              },
+          )
+          forward['tensors'][only_key] = only_file
+
+    observed = ta.captured_observed(index)
+    self.assertIsNotNone(observed)
+    places = ta.layout(observed)
+    self.assertIsNone(places.reason)
+    self.assertIn('ref_anchor', places.anchors)
+    self.assertIn('target_anchor', places.anchors)
+    self.assertIn('target_only_anchor', places.anchors)
+    point_ids = {p.id for p in places.place_points()}
+    self.assertTrue(any(pid.endswith(':target_only') for pid in point_ids))
+    # Position-analysis (tensor_range) should not crash on target-only anchors.
+    found = ta.stage(index, 1, 'decode', observed, None)
+    ranged = ta.tensor_range(
+        found, found.start, found.end, 4, None, 'mean', None
+    )
+    self.assertNotEmpty(ranged['rows'])
+
 
 if __name__ == '__main__':
   test_main.main()

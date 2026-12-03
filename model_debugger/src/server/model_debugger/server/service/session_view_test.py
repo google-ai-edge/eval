@@ -29,6 +29,8 @@ from model_debugger.server.capture import capture_index
 from model_debugger.server.service import session_view
 from model_debugger.server.testing import capture_fixtures as fixtures
 from model_debugger.server.testing import test_main
+import numpy as np
+from safetensors import numpy as safetensors_np
 
 _RECORD = {
     'id': 'chat-1',
@@ -1447,6 +1449,39 @@ class SessionViewTest(absltest.TestCase):
         )
         for side, chat in zip(capture_index.SIDES, chats)
     }
+
+  def test_external_runtime_taps_become_available_in_session_view(self):
+    """An external-runtime capture with post_* taps enables intermediate_tensors."""
+    root = pathlib.Path(self.create_tempdir().full_path)
+    index = fixtures.capture(root, _EXCHANGES[:1], observe=False)
+    for side in capture_index.SIDES:
+      index.sides[side]['runtime'] = {'name': 'External', 'version': '1'}
+      entry = index.turn(1)['sides'][side]
+      directory = index.root / entry['dir']
+      for forward in entry['forwards']:
+        key = 'post_unit.step.0.tap_0'
+        name = (
+            f'{forward["signature"]}_{key}_step_{forward["step"]}.safetensors'
+        )
+        safetensors_np.save_file(
+            {key: np.ones((1, forward['rows'], 4), dtype=np.float32)},
+            directory / name,
+            metadata={
+                'signature': forward['signature'],
+                'step': str(forward['step']),
+            },
+        )
+        forward['tensors'][key] = name
+    view = session_view.compared(index)
+    self.assertEqual(
+        view.stages[1]['decode']['analyses']['intermediate_tensors'],
+        _AVAILABLE,
+    )
+    self.assertEqual(
+        view.stages[1]['prefill']['analyses']['intermediate_tensors'],
+        _AVAILABLE,
+    )
+    self.assertNotEmpty(view.batches)
 
 
 if __name__ == '__main__':

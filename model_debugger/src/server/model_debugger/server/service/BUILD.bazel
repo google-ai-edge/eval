@@ -221,6 +221,8 @@ py_test(
         "//model_debugger/server/testing:capture_fixtures",
         "//model_debugger/server/testing:test_main",
         requirement("absl-py"),
+        requirement("numpy"),
+        requirement("safetensors"),
     ],
 )
 

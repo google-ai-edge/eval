@@ -506,11 +506,12 @@ def check_start(
       )
     if device.without_app:
       raise errors.Conflict(f'{SIDE_NAMES[role]}: {no_app(device)}')
-    if run.get('runtime') == model_store.PYTORCH and (
+    runtime = run.get('runtime') or model_store.LITERT_LM
+    if runtime != model_store.LITERT_LM and (
         device.id != launcher.LOCAL_DEVICE_ID
     ):
       raise errors.Conflict(
-          f'{SIDE_NAMES[role]}: a PyTorch model runs on this computer only.'
+          f'{SIDE_NAMES[role]}: a {runtime} model runs on this computer only.'
       )
     if device.chooses_build and not run.get('runnerBuild'):
       raise errors.Conflict(f'{SIDE_NAMES[role]}: choose a runner version.')
@@ -798,7 +799,8 @@ class ModelServer:
           devices[role],
           run.get('runnerBuild'),
           context.lock,
-          model.path if model.runtime == model_store.PYTORCH else None,
+          # A runner that reads its model in place is given its directory.
+          model.path if model.runtime != model_store.LITERT_LM else None,
       )
     model_server = cls(owner['id'], sides, context)
     model_server.job_id = job_id
@@ -941,6 +943,7 @@ class ModelServer:
               'info': info,
               'load': load,
               'loaded': loaded,
+              'runtime_name': loaded_model.runtime,
           },
           # What the model's files say, by which two models are
           # compared.
