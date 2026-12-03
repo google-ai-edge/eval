@@ -136,7 +136,9 @@ class Side:
       self.info = info
     reported = info.runtime.version
     chosen = self.build
-    if runner_builds.is_external(chosen):
+    if runner_builds.is_external(chosen) or (
+        self.model_dir is not None and chosen != runner_builds.PYTORCH
+    ):
       expected = runner_pb2.RuntimeInfo.EXTERNAL
     elif chosen == runner_builds.PYTORCH:
       expected = runner_pb2.RuntimeInfo.PYTORCH
@@ -156,12 +158,7 @@ class Side:
           f'{self.device.name} runs a runner of {name}, which is not '
           "the runtime of this side's model; create a new Session."
       )
-    if (
-        chosen
-        and chosen != runner_builds.DEVELOPMENT
-        and not runner_builds.is_in_place(chosen)
-        and reported != chosen
-    ):
+    if chosen and runner_builds.is_commit_id(chosen) and reported != chosen:
       # Only this computer launches the build chosen; elsewhere the
       # runner is the App installed, and no version is chosen there.
       if self.device.chooses_build:

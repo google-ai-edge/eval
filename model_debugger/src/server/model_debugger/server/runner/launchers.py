@@ -39,6 +39,7 @@ from model_debugger.server.runner import ios_simulator_launcher
 from model_debugger.server.runner import launch_records
 from model_debugger.server.runner import launcher
 from model_debugger.server.runner import local_launcher
+from model_debugger.server.runner import runner_builder
 from model_debugger.server.runner import runner_builds
 from model_debugger.server.util import errors
 
@@ -50,26 +51,45 @@ class Launchers(launcher.Devices):
       self,
       builds: runner_builds.RunnerBuilds,
       android_app: pathlib.Path | None = None,
+      builder: runner_builder.RunnerBuilder | None = None,
   ) -> None:
     """Finds the tools; a missing one simply contributes no devices.
 
     Args:
-        builds: The command-line runner builds of this computer; with none, it
-          is no device.
+        builds: The runner builds of this computer; with none, it is no device.
         android_app: The Android Runner App's APK, installed on a device that
           lacks it or has another version as a Session starts there; None to
           install none.
+        builder: Optional on-demand runner builder invoked before launching
+          buildable revision specs.
     """
     adb = android_launcher.find_adb()
     xcrun = shutil.which('xcrun')
+    self._builds = builds
+    self._builder = builder
     self._records = launch_records.LaunchRecords()
     records = self._records
+    presets = builder.presets() if builder is not None else ()
+    has_local_builder = any(
+        p.target == runner_builds.TARGET_LOCAL for p in presets
+    )
+    has_android_builder = any(
+        p.target == runner_builds.TARGET_ANDROID for p in presets
+    )
     self._launchers: list[launcher.Launcher] = [
-        local_launcher.LocalLauncher(builds, records)
+        local_launcher.LocalLauncher(
+            builds, records, has_builder=has_local_builder
+        )
     ]
     if adb is not None:
       self._launchers.append(
-          android_launcher.AndroidLauncher(adb, records, android_app)
+          android_launcher.AndroidLauncher(
+              adb,
+              records,
+              android_app,
+              builds=builds,
+              has_builder=has_android_builder,
+          )
       )
     if xcrun is not None:
       self._launchers.append(
@@ -124,19 +144,35 @@ class Launchers(launcher.Devices):
           failed.
     """
     place, device = self._find(device_id)
-    device = place.prepare(device)
-    if device.without_app:
-      raise RuntimeError(f'No Runner App is installed on {device.name}.')
-    deadline = time.monotonic() + launcher.LAUNCH_SECONDS
-    if model_dir is not None:
-      launched = place.launch(device, deadline, build, model_dir)
-    else:
-      launched = place.launch(device, deadline, build)
+    held: list[str] = []
+    if build:
+      self._builds.hold(build)
+      held.append(build)
     try:
-      launched.wait_until_serving(deadline)
-    except BaseException:
-      launched.stop()
-      raise
+      if build and self._builder is not None and self._builder.can_build(build):
+        resolved = self._builder.ensure_built(build)
+        if resolved and resolved != build:
+          self._builds.hold(resolved)
+          held.append(resolved)
+        build = resolved
+      device = place.prepare(device, build)
+      if device.without_app or (
+          device.transport == 'adb' and device.app is None
+      ):
+        raise RuntimeError(f'No Runner App is installed on {device.name}.')
+      deadline = time.monotonic() + launcher.LAUNCH_SECONDS
+      if model_dir is not None:
+        launched = place.launch(device, deadline, build, model_dir)
+      else:
+        launched = place.launch(device, deadline, build)
+      try:
+        launched.wait_until_serving(deadline)
+      except BaseException:
+        launched.stop()
+        raise
+    finally:
+      for build_id in held:
+        self._builds.release(build_id)
     logging.info(
         'Launched a runner (%s) on %s at %s',
         build or 'installed',

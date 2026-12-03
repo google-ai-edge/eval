@@ -82,6 +82,7 @@ class Device:
         self.app is not None
         and not self.app.installed
         and not self.installs_app
+        and not self.chooses_build
     )
 
 
@@ -228,14 +229,15 @@ class Launcher(abc.ABC):
     del device  # The App installed is the only runner.
     return []
 
-  def prepare(self, device: Device) -> Device:
+  def prepare(self, device: Device, build: str | None = None) -> Device:
     """Readies one of its devices for a launch; returns it as it is then.
 
     A launcher given the Runner App installs it here where it is missing or
-    not the one this server is written for.
+    not the one this server is written for, or installs the chosen APK build.
 
     Args:
       device: One of its devices, about to be launched on.
+      build: Optional build id chosen for this launch.
 
     Returns:
       The device, as it is once readied.
@@ -243,6 +245,7 @@ class Launcher(abc.ABC):
     Raises:
       RuntimeError: A tool failed.
     """
+    del build
     return device
 
   @abc.abstractmethod

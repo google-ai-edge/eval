@@ -32,7 +32,8 @@ when it runs: its side then checks the commit (session/side.py).
 # class body would name if annotations were evaluated on definition.
 from __future__ import annotations
 
-from collections.abc import Mapping
+import collections
+from collections.abc import Collection, Mapping
 import dataclasses
 import datetime
 import hashlib
@@ -41,7 +42,11 @@ import os
 import pathlib
 import re
 import shutil
+import threading
 from typing import Any
+import uuid
+
+from absl import logging
 
 # The id of the development build, as a Session records its choice of it.
 DEVELOPMENT = 'dev'
@@ -51,6 +56,21 @@ PYTORCH = 'pytorch'
 # knows only by the command that runs it and the runtime name it was given
 # (RunnerBuilds). Like the PyTorch runner, it reads its model in place.
 EXTERNAL = 'external'
+# The id of the Runner App already installed on a phone, when choosing builds.
+INSTALLED = 'installed'
+
+# Launch targets a build manifest can declare.
+TARGET_LOCAL = 'local'
+TARGET_ANDROID = 'android'
+_VALID_TARGETS = frozenset((TARGET_LOCAL, TARGET_ANDROID))
+
+# How a runner consumes its model: uploaded over gRPC or read in place.
+MODEL_MODE_UPLOAD = 'upload'
+MODEL_MODE_IN_PLACE = 'in_place'
+_VALID_MODEL_MODES = frozenset((MODEL_MODE_UPLOAD, MODEL_MODE_IN_PLACE))
+
+# Prefix of temporary staging directories being removed by collect().
+_PENDING_PREFIX = '.pending-'
 
 
 def external_id(runtime: str) -> str:
@@ -68,6 +88,11 @@ def is_external(build_id: str | None) -> bool:
 def is_in_place(build_id: str | None) -> bool:
   """Whether `build_id` reads its model in place (--model_dir)."""
   return build_id == PYTORCH or is_external(build_id)
+
+
+def is_commit_id(build_id: str | None) -> bool:
+  """Whether `build_id` is a 40-hex kept commit SHA."""
+  return isinstance(build_id, str) and bool(_COMMIT.fullmatch(build_id))
 
 
 # The runtimes a build hosts, as the UI names them.
@@ -96,6 +121,7 @@ _UNDATED = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 # commit.json.
 _LIBRARY = 'liblitert-lm.dylib'
 _COMMIT = re.compile(r'[0-9a-f]{40}')
+_SHA256_HEX = re.compile(r'^[0-9a-f]{64}$')
 _CHUNK = 1 << 20
 _RUNTIME_NAME_LIMIT = 128
 
@@ -149,6 +175,17 @@ class Build:
         external runtime's name.
       command: The command that runs it, if not its runner alone (the PyTorch
         and external runners').
+      target: Launch target ('local' or 'android'); defaults to TARGET_LOCAL.
+      model_mode: How the runner consumes models ('upload' or 'in_place');
+        defaults to MODEL_MODE_UPLOAD.
+      custom_label: Explicit display label from a manifest; '' uses the default
+        generated label.
+      managed: Whether this manifest was produced by a builder and is eligible
+        for Session-reference GC via collect().
+      manifest_path: Path to the backing `runners.d/*.json` manifest, or None.
+      artifact_dir: Directory holding managed build files for GC, or None.
+      source_spec: Optional build spec (`preset@rev`) that produced this
+        manifest, matched alongside `id` during collect().
   """
 
   id: str
@@ -160,6 +197,13 @@ class Build:
   reason: str
   runtime: str = LITERT_LM
   command: tuple[str, ...] = ()
+  target: str = TARGET_LOCAL
+  model_mode: str = MODEL_MODE_UPLOAD
+  custom_label: str = ''
+  managed: bool = False
+  manifest_path: pathlib.Path | None = None
+  artifact_dir: pathlib.Path | None = None
+  source_spec: str = ''
 
   @property
   def available(self) -> bool:
@@ -169,6 +213,8 @@ class Build:
   @property
   def label(self) -> str:
     """What the user knows it by; unique among the builds listed."""
+    if self.custom_label:
+      return self.custom_label
     if self.id == PYTORCH:
       return 'PyTorch runner'
     if is_external(self.id):
@@ -219,8 +265,9 @@ class RunnerBuilds:
       external: tuple[str, ...] | None = None,
       external_runtime: str = '',
       external_runners: Mapping[str, tuple[str, ...]] | None = None,
+      manifests: pathlib.Path | None = None,
   ) -> None:
-    """Lists the builds kept in `kept` and the runner `development`.
+    """Lists the builds kept in `kept`, `manifests`, and `development`.
 
     Args:
         kept: The kept builds' directory, or None for none; a missing one keeps
@@ -234,6 +281,7 @@ class RunnerBuilds:
         external_runtime: The name of the runtime it hosts, as the UI shows it
           and models and runs record it; required with `external`.
         external_runners: Additional external runners, keyed by runtime name.
+        manifests: Directory of hot-reloaded `*.json` runner manifests, or None.
 
     Raises:
         ValueError: An external runner comes without a runtime name, or with one
@@ -243,6 +291,9 @@ class RunnerBuilds:
     self._development = development
     self._pytorch = tuple(pytorch) if pytorch else None
     self._pytorch_setup = pytorch_setup
+    self._manifests = manifests
+    self._lock = threading.Lock()
+    self._using: collections.Counter[str] = collections.Counter()
     self._externals: dict[str, tuple[str, ...]] = {}
     if external:
       runtime_name = validate_external_runtime(external_runtime)
@@ -274,8 +325,100 @@ class RunnerBuilds:
     """The kept builds' directory, as given."""
     return self._kept
 
-  def list(self) -> list[Build]:
-    """Returns every build: kept ones, newest commit first, then dev's."""
+  @property
+  def manifests_directory(self) -> pathlib.Path | None:
+    """The hot-reloaded manifest directory (`runners.d/`), as given."""
+    return self._manifests
+
+  def hold(self, build_id: str | None) -> None:
+    """Marks `build_id` in use so `collect()` will not remove it."""
+    if not build_id:
+      return
+    with self._lock:
+      self._using[build_id] += 1
+
+  def release(self, build_id: str | None) -> None:
+    """Releases a prior `hold()` on `build_id`."""
+    if not build_id:
+      return
+    with self._lock:
+      if self._using[build_id] > 1:
+        self._using[build_id] -= 1
+      else:
+        self._using.pop(build_id, None)
+
+  def collect(self, used: Collection[str]) -> list[str]:
+    """Deletes managed manifest builds no Session or active launch uses.
+
+    Mirrors `model_store.ModelStore.collect()` and `PreparedModels.collect()`:
+    unmanaged (user-supplied) manifests are never deleted; managed artifacts
+    are first unlinked from `manifests` and renamed to `.pending-<uuid>` under
+    the lock, then removed outside the lock.
+
+    Args:
+        used: Build ids referenced by existing Sessions.
+
+    Returns:
+        The build ids deleted.
+    """
+    if self._manifests is None or not self._manifests.is_dir():
+      return []
+    managed_root = self._manifests.parent.resolve()
+    used_set = set(used)
+    trash: list[tuple[str, pathlib.Path | None]] = []
+    pending_roots: set[pathlib.Path] = set()
+    with self._lock:
+      active = used_set | set(self._using)
+      for path in sorted(self._manifests.iterdir()):
+        if not _is_manifest_file(path):
+          continue
+        build = _manifest_build(path)
+        if not build.managed:
+          continue
+        safe_dir = (
+            build.artifact_dir
+            if build.artifact_dir is not None
+            and _safe_managed_dir(build.artifact_dir, managed_root)
+            else None
+        )
+        if safe_dir is not None and safe_dir.parent.is_dir():
+          pending_roots.add(safe_dir.parent)
+        if build.id in active or (
+            build.source_spec and build.source_spec in active
+        ):
+          continue
+        gone: pathlib.Path | None = None
+        if safe_dir is not None and safe_dir.is_dir():
+          candidate = safe_dir.parent / (_PENDING_PREFIX + uuid.uuid4().hex)
+          try:
+            safe_dir.rename(candidate)
+            gone = candidate
+          except OSError:
+            continue
+        path.unlink(missing_ok=True)
+        trash.append((build.id, gone))
+      just_renamed = {gone for _, gone in trash if gone is not None}
+      # Sweep any leftover .pending-* staging dirs from an earlier crash.
+      for root in pending_roots:
+        for entry in sorted(root.iterdir()):
+          if (
+              entry not in just_renamed
+              and entry.name.startswith(_PENDING_PREFIX)
+              and not entry.is_symlink()
+              and entry.is_dir()
+          ):
+            trash.append(('', entry))
+    for build_id, gone in trash:
+      if build_id:
+        logging.info(
+            'Deleting managed runner build %s: no Session uses it', build_id
+        )
+      if gone is not None:
+        shutil.rmtree(gone, ignore_errors=True)
+    return [build_id for build_id, _ in trash if build_id]
+
+  def list(self, target: str | None = None) -> list[Build]:
+    """Returns every build: kept ones, manifests, dev, PyTorch, external."""
     builds = []
     if self._kept is not None and self._kept.is_dir():
       builds = [
@@ -288,6 +431,22 @@ class RunnerBuilds:
           key=lambda build: _commit_time(build.commit_date),
           reverse=True,
       )
+    if self._manifests is not None and self._manifests.is_dir():
+      manifest_builds = [
+          _manifest_build(path)
+          for path in sorted(self._manifests.iterdir())
+          if _is_manifest_file(path)
+      ]
+      manifest_builds.sort(key=lambda build: build.id)
+      manifest_builds.sort(
+          key=lambda build: _commit_time(build.commit_date),
+          reverse=True,
+      )
+      seen_ids = {b.id for b in builds}
+      for build in manifest_builds:
+        if build.id not in seen_ids:
+          builds.append(build)
+          seen_ids.add(build.id)
     development = self._development
     if development is not None and development.is_file():
       builds.append(
@@ -316,6 +475,7 @@ class RunnerBuilds:
               reason=reason,
               runtime=PYTORCH_RUNTIME,
               command=self._pytorch,
+              model_mode=MODEL_MODE_IN_PLACE,
           )
       )
     single = len(self._externals) == 1
@@ -334,9 +494,39 @@ class RunnerBuilds:
               reason=reason,
               runtime=runtime_name,
               command=command,
+              model_mode=MODEL_MODE_IN_PLACE,
           )
       )
+    if target is not None:
+      return [b for b in builds if b.target == target]
     return builds
+
+  def is_in_place(self, build_id: str | None) -> bool:
+    """Whether `build_id` reads its model in place (`--model_dir`)."""
+    if is_in_place(build_id):
+      return True
+    if not build_id:
+      return False
+    build = next((b for b in self.list(TARGET_LOCAL) if b.id == build_id), None)
+    return build is not None and build.model_mode == MODEL_MODE_IN_PLACE
+
+  def apk(self, build_id: str) -> tuple[pathlib.Path, str]:
+    """Returns `(apk_path, sha256)` for an Android manifest build, verified."""
+    build = next(
+        (b for b in self.list(TARGET_ANDROID) if b.id == build_id), None
+    )
+    if build is None:
+      raise NotThereError(
+          f'The Android runner build {build_id} is not available',
+          'build or register it again',
+      )
+    if not build.available:
+      raise RuntimeError(f'{build.label} cannot be launched: {build.reason}')
+    _verify_sha256(build)
+    apk_sha = build.sha256.get(build.runner.name) or _sha256(build.runner)
+    if not apk_sha:
+      raise RuntimeError(f'{build.label} APK cannot be read: {build.runner}')
+    return build.runner, apk_sha
 
   def command(self, build_id: str | None) -> tuple[str, ...]:
     """Returns the command that runs a build, checked as runner() does.
@@ -378,10 +568,33 @@ class RunnerBuilds:
               f'This server runs no {runtime_name} runner',
               'start it with --external_runner',
           )
-      build = next(b for b in self.list() if b.runtime == runtime_name)
+      expected_id = external_id(runtime_name)
+      build = next(
+          b
+          for b in self.list(TARGET_LOCAL)
+          if b.id in (EXTERNAL, expected_id)
+          and b.runtime == runtime_name
+          and b.manifest_path is None
+      )
       if not build.available:
         raise RuntimeError(f'{build.label} cannot be launched: {build.reason}.')
       return self._externals[runtime_name]
+    if build_id:
+      manifest = next(
+          (
+              b
+              for b in self.list(TARGET_LOCAL)
+              if b.id == build_id and b.manifest_path is not None
+          ),
+          None,
+      )
+      if manifest is not None:
+        if not manifest.available:
+          raise RuntimeError(
+              f'{manifest.label} cannot be launched: {manifest.reason}'
+          )
+        _verify_sha256(manifest)
+        return manifest.command or (str(manifest.runner),)
     return (str(self.runner(build_id)),)
 
   def runner(self, build_id: str | None) -> pathlib.Path:
@@ -400,7 +613,7 @@ class RunnerBuilds:
     """
     if not build_id:
       raise NotThereError('No runner version was chosen', '')
-    build = next((b for b in self.list() if b.id == build_id), None)
+    build = next((b for b in self.list(TARGET_LOCAL) if b.id == build_id), None)
     if build is None:
       if build_id == DEVELOPMENT:
         raise NotThereError(
@@ -586,6 +799,207 @@ def _read_json(path: pathlib.Path) -> dict[str, Any]:
 
 def _string(value: object) -> str:
   return value if isinstance(value, str) else ''
+
+
+_RESERVED_MANIFEST_IDS = frozenset(
+    {DEVELOPMENT, PYTORCH, EXTERNAL, 'installed'}
+)
+
+
+def _is_reserved_manifest_id(build_id: str) -> bool:
+  return build_id in _RESERVED_MANIFEST_IDS or is_external(build_id)
+
+
+def write_manifest(
+    manifests_dir: pathlib.Path, data: Mapping[str, Any]
+) -> pathlib.Path:
+  """Atomically writes one runner manifest JSON into `manifests_dir`."""
+  build_id = _string(data.get('id'))
+  if (
+      not build_id
+      or '/' in build_id
+      or '\\' in build_id
+      or build_id.startswith('.')
+      or _is_reserved_manifest_id(build_id)
+  ):
+    raise ValueError(f'Invalid runner manifest id: {build_id!r}')
+  manifests_dir.mkdir(parents=True, exist_ok=True)
+  destination = manifests_dir / f'{build_id}.json'
+  staging = manifests_dir / f'.{build_id}.{uuid.uuid4().hex}.tmp'
+  try:
+    staging.write_text(
+        json.dumps(dict(data), indent=2, sort_keys=True) + '\n',
+        encoding='utf-8',
+    )
+    os.replace(staging, destination)
+  except BaseException:
+    staging.unlink(missing_ok=True)
+    raise
+  return destination
+
+
+def _is_manifest_file(path: pathlib.Path) -> bool:
+  """Whether `path` is a top-level `*.json` manifest file (not temp/hidden)."""
+  return (
+      path.is_file()
+      and path.suffix == '.json'
+      and not path.name.startswith('.')
+  )
+
+
+def _safe_managed_dir(path: pathlib.Path, managed_root: pathlib.Path) -> bool:
+  """Whether `path` is a non-symlink directory contained within `managed_root`."""
+  if path.is_symlink():
+    return False
+  try:
+    resolved_parent = path.parent.resolve()
+    resolved = resolved_parent / path.name
+    return resolved != managed_root and resolved.is_relative_to(managed_root)
+  except OSError:
+    return False
+
+
+def _verify_sha256(build: Build) -> None:
+  """Verifies each file recorded in `build.sha256` beside `build.runner`."""
+  for name, expected in build.sha256.items():
+    actual = _sha256(build.runner.parent / name)
+    if not actual or actual != expected:
+      raise RuntimeError(
+          f'{build.label} was changed after it was kept: {name} does '
+          'not match the SHA-256 in its manifest. Keep it again.'
+      )
+
+
+def _manifest_build(path: pathlib.Path) -> Build:
+  """Reads one `runners.d/*.json` manifest; launches nothing, hashes nothing."""
+  fallback_id = path.stem
+
+  def unavailable(
+      reason: str,
+      facts: dict[str, Any] | None = None,
+      target: str = TARGET_LOCAL,
+  ) -> Build:
+    facts = facts or {}
+    return Build(
+        _string(facts.get('id')) or fallback_id,
+        path,
+        _string(facts.get('commit')),
+        _string(facts.get('commit_date')),
+        _string(facts.get('cl')),
+        {},
+        reason,
+        runtime=_string(facts.get('runtime')) or LITERT_LM,
+        target=target,
+        custom_label=_string(facts.get('label')),
+        managed=facts.get('managed') is True,
+        manifest_path=path,
+        artifact_dir=None,
+    )
+
+  try:
+    facts = _read_json(path)
+  except (OSError, ValueError) as error:
+    return unavailable(f'{path.name} cannot be read ({error}).')
+
+  build_id = _string(facts.get('id')) or fallback_id
+  if _is_reserved_manifest_id(build_id):
+    return unavailable(f'{path.name} uses reserved id {build_id!r}.', facts)
+  target = _string(facts.get('target')) or TARGET_LOCAL
+  if target not in _VALID_TARGETS:
+    return unavailable(f'{path.name} has unknown target {target!r}.', facts)
+
+  runtime = _string(facts.get('runtime')) or LITERT_LM
+  model_mode = _string(facts.get('model_mode')) or MODEL_MODE_UPLOAD
+  if model_mode not in _VALID_MODEL_MODES:
+    return unavailable(
+        f'{path.name} has unknown model_mode {model_mode!r}.', facts, target
+    )
+
+  sha256_raw = facts.get('sha256')
+  sha256: dict[str, str] = {}
+  if sha256_raw is not None:
+    if not isinstance(sha256_raw, dict) or not all(
+        isinstance(k, str)
+        and k
+        and '/' not in k
+        and '\\' not in k
+        and not k.startswith('.')
+        and isinstance(v, str)
+        and bool(_SHA256_HEX.fullmatch(v.lower()))
+        for k, v in sha256_raw.items()
+    ):
+      return unavailable(f'{path.name} has invalid sha256 map.', facts, target)
+    sha256 = {k: v.lower() for k, v in sha256_raw.items()}
+
+  artifact_raw = _string(facts.get('artifact_dir'))
+  artifact_dir = pathlib.Path(artifact_raw) if artifact_raw else None
+  managed = facts.get('managed') is True
+  custom_label = _string(facts.get('label'))
+  source_spec = _string(facts.get('source_spec'))
+
+  if target == TARGET_ANDROID:
+    apk_raw = _string(facts.get('apk_path'))
+    if not apk_raw:
+      return unavailable(f'{path.name} has no apk_path.', facts, target)
+    apk_path = pathlib.Path(apk_raw)
+    reason = '' if apk_path.is_file() else f'{apk_path} is missing.'
+    return Build(
+        build_id,
+        apk_path,
+        _string(facts.get('commit')),
+        _string(facts.get('commit_date')),
+        _string(facts.get('cl')),
+        sha256,
+        reason,
+        runtime=runtime,
+        target=TARGET_ANDROID,
+        model_mode=MODEL_MODE_UPLOAD,
+        custom_label=custom_label,
+        managed=managed,
+        manifest_path=path,
+        artifact_dir=artifact_dir,
+        source_spec=source_spec,
+    )
+
+  raw_command = facts.get('command')
+  if (
+      not isinstance(raw_command, list)
+      or not raw_command
+      or not all(isinstance(part, str) and part for part in raw_command)
+  ):
+    return unavailable(f'{path.name} has no command.', facts, target)
+  command = tuple(raw_command)
+  runner_path = pathlib.Path(command[0])
+  reason = ''
+  if not runner_path.is_file():
+    resolved_exe = shutil.which(command[0])
+    if resolved_exe is None:
+      reason = f'{command[0]} is not there.'
+    else:
+      runner_path = pathlib.Path(resolved_exe)
+  if not reason and sha256:
+    for name in sorted(sha256):
+      if not (runner_path.parent / name).is_file():
+        reason = f'{name} is missing.'
+        break
+  return Build(
+      build_id,
+      runner_path,
+      _string(facts.get('commit')),
+      _string(facts.get('commit_date')),
+      _string(facts.get('cl')),
+      sha256,
+      reason,
+      runtime=runtime,
+      command=command,
+      target=TARGET_LOCAL,
+      model_mode=model_mode,
+      custom_label=custom_label,
+      managed=managed,
+      manifest_path=path,
+      artifact_dir=artifact_dir,
+      source_spec=source_spec,
+  )
 
 
 def _sha256(path: pathlib.Path) -> str:

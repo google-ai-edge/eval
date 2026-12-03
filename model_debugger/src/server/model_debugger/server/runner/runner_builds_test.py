@@ -14,6 +14,7 @@
 
 """Tests of this computer's runner builds: kept ones and the development one."""
 
+import hashlib
 import json
 import os
 import pathlib
@@ -352,6 +353,107 @@ class RunnerBuildsTest(absltest.TestCase):
     )
     with self.assertRaises(runner_builds.NotThereError):
       builds.command(runner_builds.EXTERNAL)
+
+  def test_manifests_hot_reload_and_filter_by_target(self):
+    """runners.d/*.json manifests are listed by target and verified."""
+    manifests = self.tmp_path / 'runners.d'
+    local_dir = self.tmp_path / 'kept_local'
+    local_dir.mkdir()
+    local_bin = local_dir / 'my_runner'
+    local_bin.write_text('#!/bin/sh\n')
+    local_bin.chmod(0o755)
+    local_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+
+    apk_dir = self.tmp_path / 'kept_apk'
+    apk_dir.mkdir()
+    apk_file = apk_dir / 'runner.apk'
+    apk_file.write_bytes(b'fake-apk-bytes')
+    apk_sha = hashlib.sha256(apk_file.read_bytes()).hexdigest()
+
+    builds = runner_builds.RunnerBuilds(None, None, manifests=manifests)
+    self.assertEqual(builds.list(), [])
+
+    runner_builds.write_manifest(
+        manifests,
+        {
+            'id': 'custom-v1',
+            'target': 'local',
+            'runtime': 'CustomRT',
+            'label': 'CustomRT · rev1',
+            'command': [str(local_bin), '--flag'],
+            'model_mode': 'in_place',
+            'sha256': {'my_runner': local_sha},
+        },
+    )
+    runner_builds.write_manifest(
+        manifests,
+        {
+            'id': 'android-rev1',
+            'target': 'android',
+            'runtime': 'LiteRT-LM',
+            'label': 'LiteRT-LM APK · rev1',
+            'apk_path': str(apk_file),
+            'sha256': {'runner.apk': apk_sha},
+        },
+    )
+
+    local_list = builds.list(runner_builds.TARGET_LOCAL)
+    android_list = builds.list(runner_builds.TARGET_ANDROID)
+    self.assertEqual([b.id for b in local_list], ['custom-v1'])
+    self.assertEqual(local_list[0].label, 'CustomRT · rev1')
+    self.assertTrue(builds.is_in_place('custom-v1'))
+    self.assertEqual(builds.command('custom-v1'), (str(local_bin), '--flag'))
+
+    self.assertEqual([b.id for b in android_list], ['android-rev1'])
+    self.assertEqual(builds.apk('android-rev1'), (apk_file, apk_sha))
+
+    # Tampering with a file is caught on command() / apk().
+    apk_file.write_bytes(b'tampered')
+    with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
+      builds.apk('android-rev1')
+
+  def test_collect_deletes_unreferenced_managed_builds_only(self):
+    """collect() mirrors model GC: keeps referenced, held, and unmanaged."""
+    manifests = self.tmp_path / 'runners.d'
+    kept_root = self.tmp_path / 'managed_kept'
+
+    def add_manifest(name: str, managed: bool) -> pathlib.Path:
+      art = kept_root / name
+      art.mkdir(parents=True)
+      f = art / 'runner.apk'
+      f.write_bytes(name.encode())
+      runner_builds.write_manifest(
+          manifests,
+          {
+              'id': name,
+              'target': 'android',
+              'runtime': 'LiteRT-LM',
+              'apk_path': str(f),
+              'managed': managed,
+              'artifact_dir': str(art),
+          },
+      )
+      return art
+
+    used_dir = add_manifest('m-used', managed=True)
+    held_dir = add_manifest('m-held', managed=True)
+    unused_dir = add_manifest('m-unused', managed=True)
+    unmanaged_dir = add_manifest('u-manual', managed=False)
+
+    builds = runner_builds.RunnerBuilds(None, None, manifests=manifests)
+    builds.hold('m-held')
+    deleted = builds.collect(used=['m-used'])
+    self.assertEqual(deleted, ['m-unused'])
+    self.assertFalse(unused_dir.exists())
+    self.assertFalse((manifests / 'm-unused.json').exists())
+    self.assertTrue(used_dir.exists())
+    self.assertTrue(held_dir.exists())
+    self.assertTrue(unmanaged_dir.exists())
+
+    builds.release('m-held')
+    self.assertEqual(builds.collect(used=['m-used']), ['m-held'])
+    self.assertFalse(held_dir.exists())
+    self.assertTrue(unmanaged_dir.exists())
 
 
 if __name__ == '__main__':

@@ -44,12 +44,24 @@ py_library(
 )
 
 py_library(
+    name = "runner_builder",
+    srcs = [
+        "__init__.py",
+        "runner_builder.py",
+    ],
+    deps = ["//model_debugger/server:package"],
+)
+
+py_library(
     name = "runner_builds",
     srcs = [
         "__init__.py",
         "runner_builds.py",
     ],
-    deps = ["//model_debugger/server:package"],
+    deps = [
+        "//model_debugger/server:package",
+        requirement("absl-py"),
+    ],
 )
 
 py_library(
@@ -115,6 +127,7 @@ py_library(
         ":app_version",
         ":launch_records",
         ":launcher",
+        ":runner_builds",
         ":tool",
         requirement("absl-py"),
     ],
@@ -163,6 +176,7 @@ py_library(
         ":launch_records",
         ":launcher",
         ":local_launcher",
+        ":runner_builder",
         ":runner_builds",
         "//model_debugger/server/util:errors",
         requirement("absl-py"),

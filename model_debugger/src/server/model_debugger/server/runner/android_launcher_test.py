@@ -14,6 +14,7 @@
 
 """Tests of the Android launcher, with adb stubbed."""
 
+import hashlib
 import pathlib
 import shutil
 import socket
@@ -377,6 +378,64 @@ class AndroidLauncherTest(absltest.TestCase):
             (_ADB, '-s', 'R5CW', 'shell', 'pidof', _APP),
         ],
     )
+
+  def test_android_chooses_apk_manifest_and_skips_reinstall_same_sha(self):
+    """AndroidLauncher exposes target=android manifests and caches SHA."""
+    tmp = pathlib.Path(self.create_tempdir().full_path)
+    manifests = tmp / 'runners.d'
+    apk_a = tmp / 'apk_a' / 'runner.apk'
+    apk_b = tmp / 'apk_b' / 'runner.apk'
+    for apk, data in ((apk_a, b'apk-a'), (apk_b, b'apk-b')):
+      apk.parent.mkdir(parents=True)
+      apk.write_bytes(data)
+      runner_builds.write_manifest(
+          manifests,
+          {
+              'id': apk.parent.name,
+              'target': 'android',
+              'runtime': 'LiteRT-LM',
+              'label': f'APK {apk.parent.name}',
+              'apk_path': str(apk),
+              'sha256': {'runner.apk': hashlib.sha256(data).hexdigest()},
+          },
+      )
+    builds = runner_builds.RunnerBuilds(None, None, manifests=manifests)
+    adb = (_ADB, '-s', 'R5CW')
+    with fake_runner.FakeRunner(fake_runner.no_reply) as runner:
+      outputs = _android_outputs(int(runner.address.rsplit(':', 1)[1]))
+      outputs[(*adb, 'install', '--no-streaming', '-r', '-d', str(apk_a))] = (
+          'Success\n'
+      )
+      outputs[(*adb, 'install', '--no-streaming', '-r', '-d', str(apk_b))] = (
+          'Success\n'
+      )
+      tools = _android(self, outputs)
+      found = launchers.Launchers(builds)
+      devices = {d.id: d for d in found.devices()}
+      self.assertTrue(devices['android:R5CW'].chooses_build)
+      self.assertFalse(devices['android:emulator-5554'].without_app)
+      build_ids = [b.id for b in found.builds('android:R5CW')]
+      self.assertEqual(build_ids, ['apk_a', 'apk_b', runner_builds.INSTALLED])
+
+      # First launch installs apk_a.
+      launched1 = found.launch('android:R5CW', build='apk_a')
+      launched1.stop()
+      installs_after_first = [c for c in tools.commands if 'install' in c]
+      self.assertEqual(len(installs_after_first), 1)
+      self.assertIn(str(apk_a), installs_after_first[0])
+
+      # Second launch of same apk_a skips adb install (same SHA).
+      launched2 = found.launch('android:R5CW', build='apk_a')
+      launched2.stop()
+      installs_after_second = [c for c in tools.commands if 'install' in c]
+      self.assertEqual(len(installs_after_second), 1)
+
+      # Switching to apk_b installs apk_b with -r -d.
+      launched3 = found.launch('android:R5CW', build='apk_b')
+      launched3.stop()
+      installs_after_third = [c for c in tools.commands if 'install' in c]
+      self.assertEqual(len(installs_after_third), 2)
+      self.assertIn(str(apk_b), installs_after_third[1])
 
 
 if __name__ == '__main__':

@@ -18,12 +18,14 @@ import dataclasses
 import os
 import pathlib
 import shutil
+import threading
 from typing import Any
 
 from absl import logging
 from model_debugger.server.runner import app_version
 from model_debugger.server.runner import launch_records
 from model_debugger.server.runner import launcher
+from model_debugger.server.runner import runner_builds
 from model_debugger.server.runner import tool
 
 # The Android App's activity, which starts its runner.
@@ -63,18 +65,33 @@ class AndroidLauncher(launcher.Launcher):
       adb: str,
       records: launch_records.LaunchRecords | None = None,
       app: pathlib.Path | None = None,
+      builds: runner_builds.RunnerBuilds | None = None,
+      has_builder: bool = False,
   ) -> None:
     """Reaches devices through `adb`.
 
     Args:
         adb: The adb command.
         records: Where its launches are recorded; None for its own.
-        app: The Runner App's APK, installed on a device whose App is missing
-          or not the one this server is written for; None to install none.
+        app: The Runner App's APK, installed on a device whose App is missing or
+          not the one this server is written for; None to install none.
+        builds: Optional build registry supplying target='android' APK builds.
+        has_builder: Whether a builder can produce Android APK builds on demand.
     """
     self._adb = adb
     self._records = records or launch_records.LaunchRecords()
     self._app = app
+    self._builds = builds
+    self._has_builder = has_builder
+    self._install_lock = threading.Lock()
+    self._installed: dict[str, tuple[str, app_version.App]] = {}
+
+  def _chooses_build(self) -> bool:
+    if self._has_builder:
+      return True
+    if self._builds is None:
+      return False
+    return bool(self._builds.list(runner_builds.TARGET_ANDROID))
 
   def devices(self) -> list[launcher.Device]:
     """Returns the authorized devices, each with its App, if installed.
@@ -87,6 +104,7 @@ class AndroidLauncher(launcher.Launcher):
     except RuntimeError as error:
       logging.info('No Android devices: %s', error)
       return []
+    chooses = self._chooses_build()
     found = []
     for line in listing.splitlines()[1:]:
       fields = line.split()
@@ -106,36 +124,82 @@ class AndroidLauncher(launcher.Launcher):
               'Android',
               'adb',
               False,
+              chooses_build=chooses,
               app=app,
-              installs_app=self._app is not None and bool(app.notice),
+              installs_app=(
+                  not chooses and self._app is not None and bool(app.notice)
+              ),
           )
       )
     return found
 
-  def prepare(self, device: launcher.Device) -> launcher.Device:
-    """Installs this server's App where it is missing or of another version.
+  def builds(self, device: launcher.Device) -> list[runner_builds.Build]:
+    """Returns the Android APK builds a Session may choose on `device`."""
+    if not device.chooses_build:
+      return []
+    found = (
+        list(self._builds.list(runner_builds.TARGET_ANDROID))
+        if self._builds is not None
+        else []
+    )
+    if device.app is not None and device.app.installed:
+      found.append(
+          runner_builds.Build(
+              runner_builds.INSTALLED,
+              pathlib.Path(launcher.APP_ID),
+              commit=device.app.commit,
+              commit_date=device.app.commit_date,
+              cl='',
+              sha256={},
+              reason='',
+              runtime=runner_builds.LITERT_LM,
+              target=runner_builds.TARGET_ANDROID,
+              custom_label=f'Installed · {device.app.label}',
+          )
+      )
+    return found
+
+  def prepare(
+      self, device: launcher.Device, build: str | None = None
+  ) -> launcher.Device:
+    """Installs the chosen APK build, or this server's default App if needed.
 
     Args:
       device: The device about to be launched on.
+      build: Optional build id chosen for this launch.
 
     Returns:
       The device, with the App it has once installed.
 
     Raises:
-      RuntimeError: adb failed to install it.
+      RuntimeError: adb failed to install it, or the chosen APK is invalid.
     """
-    if not device.installs_app or self._app is None:
-      return device
     serial = device.id.removeprefix('android:')
     adb = (self._adb, '-s', serial)
-    logging.info('Installing %s on %s', self._app, device.name)
-    # Pushed whole: a streamed install fails badly over a slow link (DDP).
-    tool.run(
-        [*adb, 'install', '--no-streaming', '-r', '-d', str(self._app)]
-    )
-    return dataclasses.replace(
-        device, app=_read_app(adb), installs_app=False
-    )
+    if build and build != runner_builds.INSTALLED and self._builds is not None:
+      apk_path, apk_sha = self._builds.apk(build)
+      with self._install_lock:
+        if (
+            device.app is not None
+            and device.app.installed
+            and self._installed.get(serial) == (apk_sha, device.app)
+        ):
+          return device
+        logging.info('Installing %s (%s) on %s', apk_path, build, device.name)
+        # Pushed whole: a streamed install fails badly over a slow link (DDP).
+        tool.run([*adb, 'install', '--no-streaming', '-r', '-d', str(apk_path)])
+        installed_app = _read_app(adb)
+        self._installed[serial] = (apk_sha, installed_app)
+      return dataclasses.replace(device, app=installed_app, installs_app=False)
+    if not device.installs_app or self._app is None:
+      return device
+    with self._install_lock:
+      logging.info('Installing %s on %s', self._app, device.name)
+      # Pushed whole: a streamed install fails badly over a slow link (DDP).
+      tool.run([*adb, 'install', '--no-streaming', '-r', '-d', str(self._app)])
+      self._installed.pop(serial, None)
+      installed_app = _read_app(adb)
+    return dataclasses.replace(device, app=installed_app, installs_app=False)
 
   def launch(
       self,

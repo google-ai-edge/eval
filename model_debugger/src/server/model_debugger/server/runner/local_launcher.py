@@ -102,19 +102,25 @@ class LocalLauncher(launcher.Launcher):
       self,
       builds: runner_builds.RunnerBuilds,
       records: launch_records.LaunchRecords | None = None,
+      has_builder: bool = False,
   ) -> None:
     """Runs the builds of `builds`; with none, it is no device.
 
     Args:
         builds: This computer's runner builds.
         records: Where its launches are recorded; None for its own.
+        has_builder: Whether a runner builder can produce local builds on
+          demand.
     """
     self._builds = builds
     self._records = records or launch_records.LaunchRecords()
+    self._has_builder = has_builder
 
   def devices(self) -> list[launcher.Device]:
-    """Returns this computer, while it has a build, launchable or not."""
-    if not self._builds.list():
+    """Returns this computer, while it has a local build, launchable or not."""
+    if not self._has_builder and not self._builds.list(
+        runner_builds.TARGET_LOCAL
+    ):
       return []
     system = platform.system()
     return [
@@ -129,9 +135,9 @@ class LocalLauncher(launcher.Launcher):
     ]
 
   def builds(self, device: launcher.Device) -> list[runner_builds.Build]:
-    """Returns this computer's builds, read anew."""
+    """Returns this computer's local builds, read anew."""
     del device  # Its only device.
-    return self._builds.list()
+    return self._builds.list(runner_builds.TARGET_LOCAL)
 
   def launch(
       self,
@@ -159,7 +165,7 @@ class LocalLauncher(launcher.Launcher):
         RunnerBuilds.runner), or its runner did not say its port.
     """
     command = [*self._builds.command(build), '--listen', '127.0.0.1:0']
-    if runner_builds.is_in_place(build):
+    if self._builds.is_in_place(build):
       if model_dir is None:
         raise RuntimeError(f'This runner needs its model: {build!r}.')
       command += ['--model_dir', str(model_dir)]
