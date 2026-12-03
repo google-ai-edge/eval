@@ -28,6 +28,7 @@ from model_debugger.server.capture import capture_index
 from model_debugger.server.capture import tensor_file
 from model_debugger.server.graph import counterparts
 from model_debugger.server.graph import pytorch_binding
+from model_debugger.server.tap import tap_scan
 from model_debugger.server.testing import capture_fixtures as fixtures
 from model_debugger.server.testing import test_main
 import numpy as np
@@ -1309,6 +1310,62 @@ class TensorAnalysisTest(absltest.TestCase):
         found, found.start, found.end, 4, None, 'mean', None
     )
     self.assertNotEmpty(ranged['rows'])
+
+  def test_two_runtimes_without_shared_architecture_pair_by_hand(self):
+    """An external runtime and LiteRT-LM pair via manual mappings."""
+    anchor = ta.manual_anchor('p1')
+    ref_point = tap_scan.Point(
+        id='decode:0:0',
+        signature='decode',
+        subgraph=0,
+        op=0,
+        output=0,
+        tensor=1,
+        tensor_name='layer_0/out',
+        shape=(1, 1, 6),
+        dtype='FLOAT32',
+        operator='FULLY_CONNECTED',
+        output_name=None,
+        context_axes=(),
+        reason='',
+        layer=0,
+    )
+    target_point = tap_scan.Point(
+        id='decode:unit.step.0.tap_0',
+        signature='decode',
+        subgraph=0,
+        op=0,
+        output=0,
+        tensor=0,
+        tensor_name='unit.step.0.tap_0',
+        shape=(1, 1, 6),
+        dtype='FLOAT32',
+        operator='',
+        output_name=None,
+        context_axes=(),
+        reason='',
+        layer=0,
+    )
+    observed = ta.Observed({
+        'ref': ta.Side(
+            _SHA,
+            (ref_point,),
+            places={ref_point.id: ((0, anchor),)},
+            labels={anchor: 'layer 0 out'},
+        ),
+        'target': ta.Side(
+            'cd' * 32,
+            (target_point,),
+            runtime='External',
+            places={target_point.id: ((0, anchor),)},
+            labels={anchor: 'layer 0 out'},
+            keys={target_point.id: 'post_unit.step.0.tap_0'},
+        ),
+    })
+    places = ta.layout(observed)
+    self.assertIsNone(places.reason)
+    self.assertEqual(places.layers, (0,))
+    self.assertEqual(places.anchors, (anchor,))
 
 
 if __name__ == '__main__':

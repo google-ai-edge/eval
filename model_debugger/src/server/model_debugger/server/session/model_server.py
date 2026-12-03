@@ -1541,7 +1541,7 @@ class ModelServer:
     self._end_turn(turn, 'completed', '')
 
   def _keep_exported(self, turn: Turn) -> None:
-    """Hands each PyTorch side's execution graph of a turn to be kept.
+    """Hands each non-LiteRT-LM side's execution graph of a turn to be kept.
 
     In role order, ref first: of two sides of one model that both
     exported its graph, the ref side's is kept, the target's then has
@@ -1559,7 +1559,7 @@ class ModelServer:
       )
       if (
           model is not None
-          and model.runtime == model_store.PYTORCH
+          and model.runtime != model_store.LITERT_LM
           and path.is_file()
       ):
         self._context.exported(

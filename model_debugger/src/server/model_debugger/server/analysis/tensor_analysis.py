@@ -740,33 +740,37 @@ def layout(observed: Observed) -> Layout:
       )
       for side in capture_index.SIDES
   ))
+  has_manual = any(
+      is_manual(anchor)
+      for _, anchor in itertools.chain.from_iterable(
+          sides['ref'].places.values()
+      )
+  )
   cross = pairing in (comparability.BY_ANCHORS, comparability.NOT_PAIRED)
+  by_hand = False
   if cross:
     found = {side: sides[side].architecture for side in sides}
     if pairing == comparability.NOT_PAIRED:
-      return dataclasses.replace(
-          empty,
-          reason=metrics.reason(
-              OTHER_ARCHITECTURE,
-              f'Ref is a {sides["ref"].runtime} model of architecture '
-              f'{found["ref"] or "unknown"}, Target a '
-              f'{sides["target"].runtime} model of architecture '
-              f'{found["target"] or "unknown"}; two runtimes are '
-              'paired by the anchors of one architecture.',
-          ),
-      )
+      if has_manual:
+        by_hand = True
+      else:
+        return dataclasses.replace(
+            empty,
+            reason=metrics.reason(
+                OTHER_ARCHITECTURE,
+                f'Ref is a {sides["ref"].runtime} model of architecture '
+                f'{found["ref"] or "unknown"}, Target a '
+                f'{sides["target"].runtime} model of architecture '
+                f'{found["target"] or "unknown"}; two runtimes are '
+                'paired by the anchors of one architecture.',
+            ),
+        )
   external_same = sides['ref'].runtime == sides['target'].runtime and sides[
       'ref'
   ].runtime not in (LITERT_LM, PYTORCH)
-  by_hand = False
-  if pairing == comparability.BY_HAND and not external_same:
+  if pairing == comparability.BY_HAND and (not external_same or has_manual):
     # Two models of one runtime pair by the pairs made by hand alone.
-    by_hand = any(
-        is_manual(anchor)
-        for _, anchor in itertools.chain.from_iterable(
-            sides['ref'].places.values()
-        )
-    )
+    by_hand = has_manual
     if not by_hand:
       return dataclasses.replace(empty, reason=_reason(NOT_PAIRED))
   points, point_places = {}, {}

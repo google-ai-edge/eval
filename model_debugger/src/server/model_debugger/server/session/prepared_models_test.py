@@ -1055,6 +1055,64 @@ class CounterpartsTest(absltest.TestCase):
       )
     self.assertIn('a copy of it observes at most 3', refused['refusal'])
 
+  def test_external_runtime_manual_pair_uses_exported_graph_tensor(self):
+    """External runtime sides resolve manual pairs via exported graph facts."""
+    ext_dir = self.world.workspace.hf / 'ext_model'
+    ext_dir.mkdir()
+    (ext_dir / 'manifest.json').write_text('{}', encoding='utf-8')
+    ext_model = self.world.models.add_local_directory(
+        ext_dir, 'ExternalRuntime'
+    )
+    self._by_hand_graphs()
+    real_tensor = self.world.graphs.tensor
+    shape = real_tensor(self.model, 'prefill_4', '1', '0')['tensor_shape']
+
+    def _tensor(model, signature, node, output):
+      if model.sha256 == ext_model.sha256:
+        return {
+            'point_id': 'decode:unit.main.0.tap_x',
+            'observable': 'true',
+            'tensor_shape': shape,
+            'tensor_dtype': 'float32',
+            'tensor_name': 'unit.main.0.tap_x',
+            'capture_key': 'post_unit.main.0.tap_x',
+            'layer': '0',
+        }
+      return real_tensor(model, signature, node, output)
+
+    self.enter_context(
+        mock.patch.object(self.world.graphs, 'tensor', side_effect=_tensor)
+    )
+    config = self.world.config()
+    config['runs'][0].update(
+        runtime='ExternalRuntime',
+        artifact=ext_model.artifact,
+        runnerBuild='external',
+    )
+    config['runs'][1]['artifact'] = self.model.artifact
+    config.update(
+        tap_profile=session_store.TAP_PROFILE,
+        tap_points={self.model.artifact: ['prefill_4:1:0']},
+    )
+    record = self.world.sessions.create(config)
+    ext_ref = {'signature': 'decode', 'node': 'n0', 'output': '0'}
+    litert_ref = {'signature': 'prefill_4', 'node': '1', 'output': '0'}
+
+    answer = self.prepared.save_pair(record, ext_ref, litert_ref, 'ext pair')
+    self.assertEqual(answer['status'], 'pairs')
+    (pair,) = answer['pairs']
+    self.assertEqual(pair['text'], '')
+    observed = self.prepared.observed(record)
+    self.assertIsNone(observed.reason)
+    ref_side = observed.sides['ref']
+    self.assertEqual(
+        ref_side.keys['decode:unit.main.0.tap_x'], 'post_unit.main.0.tap_x'
+    )
+    self.assertEqual(
+        ref_side.places['decode:unit.main.0.tap_x'],
+        ((0, f'manual:{pair["id"]}'),),
+    )
+
 
 if __name__ == '__main__':
   test_main.main()
