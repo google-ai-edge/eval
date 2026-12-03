@@ -118,7 +118,8 @@ class Model:
       sampler_defaults: The sampling the model sets, as the last runner to load
         it reported (LoadResponse.sampler_defaults, by its field names); {} if
         it reported none, None until a runner loaded it.
-      runtime: The runtime it is for: LITERT_LM or PYTORCH.
+      runtime: The runtime it is for: LITERT_LM, PYTORCH or the external
+        runner's (runner_builds.RunnerBuilds.external_runtime).
       source: Where it was fetched from, if from Hugging Face: `{repo, file,
         revision, commit}` (`file` '' for a PyTorch model's whole repository);
         None for an upload.
@@ -141,7 +142,7 @@ class Model:
     """Whether the model is still where it was recorded."""
     if self.path is None:
       return False
-    if self.runtime == PYTORCH:
+    if self.runtime != LITERT_LM:
       return self.path.is_dir()
     return self.path.is_file()
 
@@ -232,9 +233,9 @@ def _inside(path: pathlib.Path, directory: pathlib.Path) -> bool:
   )
 
 
-# The directories of the workspace a record's path may be in: uploads, and
-# downloads from Hugging Face.
-_FILE_DIRECTORIES = ('models', 'hf')
+# The directories of the workspace a record's path may be in: uploads,
+# downloads from Hugging Face, and links to this computer's model directories.
+_FILE_DIRECTORIES = ('models', 'hf', 'local')
 # The directory a record's facts are in.
 _FACTS_DIRECTORIES = ('facts',)
 
@@ -501,6 +502,44 @@ class ModelStore:
         sha256,
         source,
     )
+
+  def add_local_directory(self, path: pathlib.Path, runtime: str) -> Model:
+    """Records a model directory of this computer, for the external runner.
+
+    The server was started with it: the directory stays where it is, and the
+    workspace keeps a link to it, `local/<sha256>`, which is all collect()
+    ever deletes. Its identity is the SHA-256 of its manifest, as for a
+    PyTorch model.
+
+    Args:
+        path: The directory.
+        runtime: The external runner's runtime.
+
+    Returns:
+        The model.
+
+    Raises:
+        ValueError: `path` is not a directory, or `runtime` is empty,
+          whitespace-only, exceeds `_NAME_LIMIT`, contains control characters,
+          or names LiteRT-LM or PyTorch.
+    """
+    if not isinstance(runtime, str) or not runtime.strip():
+      raise ValueError('External model runtime must be a non-empty string.')
+    runtime = runtime.strip()
+    if len(runtime) > _NAME_LIMIT or any(ord(char) < 32 for char in runtime):
+      raise ValueError(f'Invalid external model runtime: {runtime!r}.')
+    if runtime in (LITERT_LM, PYTORCH):
+      raise ValueError(f'{runtime} models are not local directories.')
+    path = pathlib.Path(path).expanduser().resolve()
+    if not path.is_dir():
+      raise ValueError(f'{path} is not a directory.')
+    sha256, size, mtime_ns = self._manifest(path)
+    link = self._workspace.local / sha256
+    if link.is_symlink() and link.resolve() != path:
+      link.unlink()
+    if not link.is_symlink():
+      link.symlink_to(path, target_is_directory=True)
+    return self._register(link, (size, mtime_ns), path.name, runtime, sha256)
 
   def _downloaded(self, path: pathlib.Path) -> pathlib.Path:
     """`path`, its directory's links resolved, once it is in `hf/`.
@@ -779,7 +818,10 @@ class ModelStore:
         or isinstance(size, bool)
         or not isinstance(size, int)
         or size < 0
-        or runtime not in (LITERT_LM, PYTORCH)
+        or not isinstance(runtime, str)
+        or not runtime.strip()
+        or len(runtime) > _NAME_LIMIT
+        or any(ord(char) < 32 for char in runtime)
         or not isinstance(source, dict | None)
         or not isinstance(defaults, dict | None)
     ):
@@ -851,7 +893,9 @@ class ModelStore:
           model.artifact,
       )
       if model.path is not None and (
-          _inside(model.path, self._workspace.models) or _inside(model.path, hf)
+          _inside(model.path, self._workspace.models)
+          or _inside(model.path, hf)
+          or _inside(model.path, self._workspace.local)
       ):
         # Of a snapshot, only the files no model kept holds: one
         # commit may hold a LiteRT-LM file beside a PyTorch model.
@@ -925,6 +969,11 @@ class ModelStore:
     for path in self._workspace.facts.iterdir():
       if path not in facts:
         _remove(path)
+    # Links only: the directories they name are this computer's, not the
+    # workspace's.
+    for path in self._workspace.local.iterdir():
+      if path not in paths:
+        _remove(path)
     for path in self._workspace.hf.iterdir():
       if path.name.startswith('models--') and path.is_dir():
         _collect_repository(path, paths)
@@ -942,7 +991,6 @@ class ModelStore:
           key: value
           for key, value in hashes.items()
           if pathlib.Path(key).is_file()
-          and _within(pathlib.Path(key), self._workspace.root)
       }
       if there != hashes:
         json_file.write_json(hashes_path, {'files': there})

@@ -309,6 +309,7 @@ class ServerService:
       ui: pathlib.Path | None,
       graph_timeout: float = model_graphs.DEFAULT_TIMEOUT_SECONDS,
       hosts: Collection[str] | None = LOOPBACK_HOSTS,
+      local_models: Collection[tuple[pathlib.Path, str]] = (),
   ) -> 'ServerService':
     """Opens the workspace and its stores; launches no runner.
 
@@ -323,12 +324,16 @@ class ServerService:
         graph_timeout: The seconds converting one model's graph may take
           (model_graphs).
         hosts: The names requests may give as their Host; None for any.
+        local_models: The model directories of this computer to offer, each with
+          the runtime that reads it in place
+          (model_store.ModelStore.add_local_directory).
 
     Returns:
         The service, holding the workspace until close().
 
     Raises:
         RuntimeError: Another server holds the workspace.
+        ValueError: A local model is not a directory, or its runtime is invalid.
     """
     space = workspace.Workspace(workspace_root)
     model_servers = devices = scans = graphs = None
@@ -346,6 +351,11 @@ class ServerService:
       )
       pairs = mappings.MappingStore(space)
       _collect_models(models, sessions, graphs, pairs)
+      # After the collection, which deletes every model no Session names.
+      pinned_models = frozenset(
+          models.add_local_directory(path, runtime).artifact
+          for path, runtime in local_models
+      )
       prepared = prepared_models.PreparedModels(
           space,
           models,
@@ -388,6 +398,7 @@ class ServerService:
           ui,
           graphs,
           hosts,
+          pinned_models=pinned_models,
       )
     except BaseException:
       if model_servers is not None:
@@ -419,6 +430,7 @@ class ServerService:
       ui: pathlib.Path | None,
       graphs: model_graphs.ModelGraphs | None = None,
       hosts: Collection[str] | None = LOOPBACK_HOSTS,
+      pinned_models: frozenset[str] = frozenset(),
   ) -> None:
     """Serves the stores given; close() stops the runners and the workspace.
 
@@ -438,6 +450,8 @@ class ServerService:
         ui: The built UI's directory, or None to serve the API alone.
         graphs: The models' graphs; None: their routes answer 404.
         hosts: The names requests may give as their Host; None for any.
+        pinned_models: Model artifacts kept across collections even when no
+          Session references them.
     """
     self._workspace = workspace_
     self._scans = scans
@@ -478,7 +492,7 @@ class ServerService:
           sessions,
           graphs,
           prepared.mappings,
-          {run['artifact'] for run in record['runs']},
+          {run['artifact'] for run in record['runs']} - pinned_models,
       )
       return record
 

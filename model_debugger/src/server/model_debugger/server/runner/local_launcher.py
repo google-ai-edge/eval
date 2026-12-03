@@ -142,8 +142,8 @@ class LocalLauncher(launcher.Launcher):
   ) -> launcher.LaunchedRunner:
     """Starts a build's runner; returns once it said its port.
 
-    The PyTorch runner reads its model in place: it is given the model's
-    directory.
+    The PyTorch and external runners read their model in place: they are
+    given the model's directory.
 
     Args:
       device: The target device to launch the runner on.
@@ -159,9 +159,9 @@ class LocalLauncher(launcher.Launcher):
         RunnerBuilds.runner), or its runner did not say its port.
     """
     command = [*self._builds.command(build), '--listen', '127.0.0.1:0']
-    if build == runner_builds.PYTORCH:
+    if build in (runner_builds.PYTORCH, runner_builds.EXTERNAL):
       if model_dir is None:
-        raise RuntimeError('The PyTorch runner needs its model.')
+        raise RuntimeError(f'This runner needs its model: {build!r}.')
       command += ['--model_dir', str(model_dir)]
     asked_to_exit = threading.Event()
     with self._records.starting():

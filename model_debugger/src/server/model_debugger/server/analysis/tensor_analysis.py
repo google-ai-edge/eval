@@ -480,6 +480,146 @@ class Observed:
   notes: tuple[dict[str, Any], ...] = ()
 
 
+def captured_observed(index: capture_index.CaptureIndex) -> Observed | None:
+  """What external-runtime sides observed, read from the capture itself.
+
+  An external runner has no model scan or config.json on the server: any
+  `post_*` tensor it writes beside `post_logits` and the KV cache is an
+  intermediate tensor it captured. Returns None when neither side is an
+  external runtime, or when no turn holds any such tensor.
+
+  Args:
+      index: The chat's capture.
+
+  Returns:
+      The Observed specification built from captured tensors, or None.
+  """
+  runtimes = {
+      side: (index.sides[side].get('runtime') or {}).get('name') or LITERT_LM
+      for side in capture_index.SIDES
+  }
+  if all(runtime in (LITERT_LM, PYTORCH) for runtime in runtimes.values()):
+    return None
+  if not index.turns:
+    return None
+  sides = {}
+  found_any = False
+  for side in capture_index.SIDES:
+    runtime = runtimes[side]
+    sha256 = (index.sides[side].get('model') or {}).get('sha256', '')
+    if runtime in (LITERT_LM, PYTORCH):
+      sides[side] = Side(sha256, (), runtime=runtime)
+      continue
+    built = _captured_side(index, side, sha256, runtime)
+    if built.points:
+      found_any = True
+    sides[side] = built
+  if not found_any:
+    return None
+  return Observed(sides)
+
+
+def _captured_side(
+    index: capture_index.CaptureIndex,
+    side: str,
+    model_sha256: str,
+    runtime: str,
+) -> Side:
+  """Builds a Side from the extra `post_*` tensors a side's turns wrote."""
+  headers: dict[tuple[str, str], tensor_file.TensorHeader] = {}
+  by_rows: dict[tuple[str, str], dict[int, tuple[int, ...]]] = (
+      collections.defaultdict(dict)
+  )
+  for turn in index.turns:
+    entry = turn['sides'][side]
+    directory = index.root / entry['dir']
+    for forward in entry['forwards']:
+      signature = forward['signature']
+      rows = forward['rows']
+      for key, filename in forward['tensors'].items():
+        if (
+            not key.startswith('post_')
+            or key == 'post_logits'
+            or capture_index.is_kv_key(key)
+        ):
+          continue
+        pair = (signature, key)
+        if rows in by_rows[pair]:
+          continue
+        try:
+          header = tensor_file.read_header(directory / filename)
+        except (OSError, ValueError):
+          continue
+        headers.setdefault(pair, header)
+        by_rows[pair][rows] = tuple(header.shape)
+  points, places, keys, labels = [], {}, {}, {}
+  for op_index, ((signature, key), header) in enumerate(headers.items()):
+    shape = _captured_shape(by_rows[(signature, key)])
+    raw_name = key[len('post_') :]
+    metadata = header.metadata
+    layer_str = metadata.get('layer', '')
+    layer = int(layer_str) if layer_str.isascii() and layer_str.isdigit() else 0
+    anchor = metadata.get('anchor') or raw_name
+    label_text = metadata.get('label') or anchor
+    tensor_name = metadata.get('tensor_name') or raw_name
+    point_id = f'{signature}:{raw_name}'
+    points.append(
+        tap_scan.Point(
+            id=point_id,
+            signature=signature,
+            subgraph=0,
+            op=op_index,
+            output=0,
+            tensor=-1,
+            tensor_name=tensor_name,
+            shape=shape,
+            dtype=header.dtype,
+            operator=metadata.get('operator', ''),
+            output_name=None,
+            context_axes=(),
+            reason='',
+            layer=layer,
+            layer_output=anchor == OUTPUT,
+        )
+    )
+    places[point_id] = ((layer, anchor),)
+    keys[point_id] = key
+    labels.setdefault(anchor, label_text)
+  return Side(
+      model_sha256,
+      tuple(points),
+      runtime=runtime,
+      places=places,
+      labels=labels,
+      keys=keys,
+      anchors=tuple(labels),
+  )
+
+
+def _captured_shape(
+    shapes_by_rows: dict[int, tuple[int, ...]],
+) -> tuple[int, ...]:
+  """Infers a captured tensor's shape, marking a dynamic token axis ROWS."""
+  items = list(shapes_by_rows.items())
+  first = items[0][1]
+  if len(items) == 1 or all(shape == first for _, shape in items):
+    return first
+  if any(len(shape) != len(first) for _, shape in items):
+    return first
+  varying = [
+      axis
+      for axis in range(len(first))
+      if len({shape[axis] for _, shape in items}) > 1
+  ]
+  if len(varying) == 1:
+    axis = varying[0]
+    if all(shape[axis] == rows for rows, shape in items):
+      return tuple(
+          ROWS if i == axis else extent for i, extent in enumerate(first)
+      )
+  return first
+
+
 def nothing(code: str = NOT_OBSERVED, text: str | None = None) -> Observed:
   """What a Session that observes nothing comparable observes."""
   return Observed({}, metrics.reason(code, text or REASONS[code]))
@@ -553,14 +693,14 @@ class Layout:
   def place_points(self) -> list[tap_scan.Point]:
     """The points that have a place, in the model's order.
 
-    The ref side's, which are the target's of one model; of two
-    runtimes, the ref side's and then the target's.
+    Ref's points first, followed by any target-only points (e.g. across
+    runtimes or distinct external models).
 
     Returns:
         The points, each once.
     """
     found = {}
-    for side in capture_index.SIDES if self.cross else ('ref',):
+    for side in capture_index.SIDES:
       mine = {}
       for signatures in self.points.get(side, {}).values():
         mine.update({point.id: point for point in signatures.values()})
@@ -615,8 +755,11 @@ def layout(observed: Observed) -> Layout:
               'paired by the anchors of one architecture.',
           ),
       )
+  external_same = sides['ref'].runtime == sides['target'].runtime and sides[
+      'ref'
+  ].runtime not in (LITERT_LM, PYTORCH)
   by_hand = False
-  if pairing == comparability.BY_HAND:
+  if pairing == comparability.BY_HAND and not external_same:
     # Two models of one runtime pair by the pairs made by hand alone.
     by_hand = any(
         is_manual(anchor)
@@ -629,7 +772,7 @@ def layout(observed: Observed) -> Layout:
   points, point_places = {}, {}
   for side, observes in sides.items():
     places = collections.defaultdict(dict)
-    by_anchor = cross or by_hand or observes.runtime == PYTORCH
+    by_anchor = cross or by_hand or observes.runtime != LITERT_LM
     for point in observes.points:
       # A point its graph binds to an anchor is placed there; of one
       # runtime, any other is placed by its layer.
@@ -640,7 +783,10 @@ def layout(observed: Observed) -> Layout:
         mine = [(point.layer, anchor_of(point))]
       for place in mine:
         places[place][point.signature] = point
-      point_places.setdefault(point.id, mine)
+      existing = point_places.setdefault(point.id, [])
+      for place in mine:
+        if place not in existing:
+          existing.append(place)
     points[side] = dict(places)
     if cross and not points[side]:
       return dataclasses.replace(
@@ -708,7 +854,7 @@ def layout(observed: Observed) -> Layout:
           for point in itertools.chain.from_iterable(
               observes.points
               for observes in sides.values()
-              if observes.runtime == PYTORCH
+              if observes.runtime != LITERT_LM
           )
       ),
       notes=observed.notes,

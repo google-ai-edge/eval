@@ -315,6 +315,46 @@ class ModelStoreTest(parameterized.TestCase):
           self.opened.hf / 'empty'
       )
 
+  def test_add_local_directory_links_it_and_names_it_by_its_manifest(self):
+    """A model of this computer: linked from local/, never deleted itself."""
+    directory = self.tmp_path / 'outside' / 'tiny'
+    (directory / 'sub').mkdir(parents=True)
+    (directory / 'manifest.json').write_bytes(b'{}')
+    (directory / 'sub/unit.tflite').write_bytes(b'unit')
+    manifest = ''.join(
+        f'{name}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\n'
+        for name, data in (
+            ('manifest.json', b'{}'),
+            ('sub/unit.tflite', b'unit'),
+        )
+    )
+    store = model_store.ModelStore(self.opened)
+
+    model = store.add_local_directory(directory, 'Other')
+
+    sha256 = hashlib.sha256(manifest.encode()).hexdigest()
+    self.assertEqual(model.sha256, sha256)
+    self.assertEqual(model.runtime, 'Other')
+    self.assertEqual(model.name, 'tiny')
+    self.assertEqual(model.path, self.opened.local / sha256)
+    self.assertEqual(model.path.resolve(), directory.resolve())
+    self.assertTrue(model.present())
+    # Unused, it goes: its link, not the directory it names.
+    store.collect(used=())
+    self.assertEqual(list(self.opened.local.iterdir()), [])
+    self.assertTrue((directory / 'sub/unit.tflite').is_file())
+
+  def test_add_local_directory_refuses_the_known_runtimes(self):
+    """LiteRT-LM and PyTorch models come otherwise."""
+    directory = self.tmp_path / 'm'
+    directory.mkdir()
+    store = model_store.ModelStore(self.opened)
+    for runtime in (model_store.LITERT_LM, model_store.PYTORCH):
+      with self.assertRaises(ValueError):
+        store.add_local_directory(directory, runtime)
+    with self.assertRaisesRegex(ValueError, 'not a directory'):
+      store.add_local_directory(self.tmp_path / 'missing', 'Other')
+
   def test_a_model_imported_without_its_file_reads_its_facts(self):
     """adopt(): no path, never present; its facts answer for its file."""
     store = model_store.ModelStore(self.opened)
@@ -357,7 +397,8 @@ class ModelStoreTest(parameterized.TestCase):
         {**metadata, 'sha256': 'A' * 64},
         {**metadata, 'name': 'a\nb'},
         {**metadata, 'size': -1},
-        {**metadata, 'runtime': 'TF'},
+        {**metadata, 'runtime': ''},
+        {**metadata, 'runtime': 'bad\nrt'},
         [],
     ):
       with self.assertRaises(ValueError):
@@ -608,6 +649,40 @@ class ModelStoreTest(parameterized.TestCase):
     self.assertEqual(
         sorted(p.name for p in (snapshot.parents[1] / 'blobs').iterdir()),
         ['litertlm'],
+    )
+
+  def test_add_local_directory_validates_runtime_and_keeps_hashes(self):
+    """External runtime is stripped/validated and its file hashes survive collect."""
+    model_dir = self.tmp_path / 'external_model'
+    model_dir.mkdir()
+    weight = model_dir / 'weights.bin'
+    weight.write_bytes(b'external weights')
+    store = model_store.ModelStore(self.opened)
+
+    for bad_runtime in (
+        '',
+        '   ',
+        model_store.LITERT_LM,
+        model_store.PYTORCH,
+        'Bad\nRuntime',
+        'x' * (model_store._NAME_LIMIT + 1),
+    ):
+      with self.assertRaises(ValueError):
+        store.add_local_directory(model_dir, bad_runtime)
+
+    added = store.add_local_directory(model_dir, '  Other  ')
+    self.assertEqual(added.runtime, 'Other')
+    hashes_file = self.opened.root / 'file_hashes.json'
+    self.assertIn(
+        str(weight.resolve()),
+        json.loads(hashes_file.read_text())['files'],
+    )
+    # Collecting unpinned models drops the symlink, but keeps the file hash
+    # cache for the still-existing external file across restarts.
+    store.collect(set())
+    self.assertIn(
+        str(weight.resolve()),
+        json.loads(hashes_file.read_text())['files'],
     )
 
 

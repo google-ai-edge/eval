@@ -787,6 +787,26 @@ class PyTorchGraphsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'not a PyTorch model'):
       self.graphs.keep_exported(self.world.model, path, source)
 
+  def test_external_model_graph_is_unavailable_without_pytorch_messages(self):
+    """External runtime models report UNAVAILABLE without PyTorch-specific prose."""
+    ext_dir = self.root / 'ext_model'
+    ext_dir.mkdir()
+    (ext_dir / 'weights.bin').write_bytes(b'w')
+    ext_model = self.world.models.add_local_directory(ext_dir, 'Other')
+
+    state = self.graphs.state(ext_model.artifact)
+    self.assertEqual(state.status, model_graphs.UNAVAILABLE)
+    self.assertIn('Other', state.text)
+
+    layers = self.graphs.layers(ext_model)
+    self.assertIsNone(layers.stems)
+    self.assertIn('Other', layers.reason)
+    self.assertNotIn('PyTorch', layers.reason)
+
+    arch, reason = self.graphs.known_architecture(ext_model)
+    self.assertIsNone(arch)
+    self.assertEqual(reason, state.text)
+
 
 if __name__ == '__main__':
   test_main.main()

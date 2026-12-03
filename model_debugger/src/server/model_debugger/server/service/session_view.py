@@ -467,6 +467,13 @@ def compared(
       for side in conversation.values()
   )
   observed = tensor_analysis.nothing() if observed is None else observed
+  if (
+      observed.reason is not None
+      and observed.reason['code'] == tensor_analysis.NOT_OBSERVED
+  ):
+    captured = tensor_analysis.captured_observed(index)
+    if captured is not None:
+      observed = captured
   return Compared(
       index,
       conversation,

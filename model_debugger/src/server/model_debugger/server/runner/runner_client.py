@@ -66,7 +66,11 @@ _TIMEOUT_SECONDS = {
 
 
 # The runtimes this server drives.
-_RUNTIMES = (runner_pb2.RuntimeInfo.LITERT_LM, runner_pb2.RuntimeInfo.PYTORCH)
+_RUNTIMES = (
+    runner_pb2.RuntimeInfo.LITERT_LM,
+    runner_pb2.RuntimeInfo.PYTORCH,
+    runner_pb2.RuntimeInfo.EXTERNAL,
+)
 
 
 class Error(Exception):
@@ -229,8 +233,8 @@ class RunnerClient:
   ) -> runner_pb2.LoadResponse:
     """Loads the model, uploading it first if the runner's store lacks it.
 
-    A PyTorch runner is never uploaded to: it reads the model directory
-    it was started with.
+    A PyTorch or external runner is never uploaded to: it reads the model
+    directory it was started with.
 
     Args:
         request: The Load; its sha256 is that of the file at `model`.
@@ -251,9 +255,9 @@ class RunnerClient:
           f'{self._device.name} cannot run this runner on a GPU; choose CPU.'
       )
 
-    # The PyTorch runner reads its model in place and takes no upload: its
-    # NOT_FOUND is a failure like any other.
-    uploads = self.info.runtime.name != runner_pb2.RuntimeInfo.PYTORCH
+    # The PyTorch and external runners read their model in place and take no
+    # upload: their NOT_FOUND is a failure like any other.
+    uploads = self.info.runtime.name == runner_pb2.RuntimeInfo.LITERT_LM
 
     def try_load() -> runner_pb2.LoadResponse | None:
       timeout = _TIMEOUT_SECONDS['Load']
@@ -452,7 +456,8 @@ class RunnerClient:
     if info.runtime.name not in _RUNTIMES:
       name = runner_pb2.RuntimeInfo.Name.Name(info.runtime.name)
       raise Error(
-          f'The runner hosts {name}; this server runs LiteRT-LM and PyTorch.'
+          f'The runner hosts {name}; this server runs LiteRT-LM, PyTorch and '
+          'an external runtime.'
       )
     self.info = info
 

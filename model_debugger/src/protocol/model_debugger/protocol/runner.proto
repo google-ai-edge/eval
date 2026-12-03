@@ -35,18 +35,17 @@ syntax = "proto3";
 
 package model_debugger.protocol;
 
-option java_multiple_files = true;
-
 import "google/protobuf/struct.proto";
 import "google/protobuf/descriptor.proto";
+
+option java_multiple_files = true;
+option (protocol_version) = "1.0.0";
 
 extend google.protobuf.FileOptions {
   // The version of this protocol, which a runner reports as
   // RunnerInfo.protocol_version. The number is from protobuf's in-house range.
   string protocol_version = 51787;
 }
-
-option (protocol_version) = "1.0.0";
 
 service Runner {
   // Who this runner is. The server calls it first and goes on only if
@@ -144,14 +143,14 @@ message HostInfo {
     ANDROID = 4;
   }
   Platform platform = 1;
-  string os_version = 2;   // Such as "27.2".
-  string os_build = 3;     // Tells a beta or a vendor build apart.
-  string architecture = 4; // "arm64" or "x86_64".
-  string model = 5;        // The machine's model identifier, such as "Mac14,6".
+  string os_version = 2;    // Such as "27.2".
+  string os_build = 3;      // Tells a beta or a vendor build apart.
+  string architecture = 4;  // "arm64" or "x86_64".
+  string model = 5;  // The machine's model identifier, such as "Mac14,6".
   optional string chip = 6;  // Such as "Apple M2 Max".
-  int32 cpu_count = 7;     // Logical processors.
-  int64 memory_bytes = 8;  // Physical memory.
-  optional Gpu gpu = 9;    // Unset when the runner can only run on the CPU.
+  int32 cpu_count = 7;       // Logical processors.
+  int64 memory_bytes = 8;    // Physical memory.
+  optional Gpu gpu = 9;      // Unset when the runner can only run on the CPU.
 
   message Gpu {
     string name = 1;  // The chip's, as chip has it; empty where chip is unset.
@@ -168,6 +167,9 @@ message RuntimeInfo {
     NAME_UNSPECIFIED = 0;
     LITERT_LM = 1;
     PYTORCH = 2;
+    // A runtime the server knows only by the name it was started with. Its
+    // runner reads its model in place, as the PyTorch runner does.
+    EXTERNAL = 3;
   }
   Name name = 1;
   // The full commit the runtime was built from, or its release or build
@@ -325,7 +327,7 @@ message Completion {
 
 enum FinishReason {
   FINISH_REASON_UNSPECIFIED = 0;
-  FINISH_REASON_STOP = 1;    // The model finished.
+  FINISH_REASON_STOP = 1;  // The model finished.
   // max_completion_tokens was reached, or the context is full: total_tokens
   // is then context_length, and the next Send fails with RESOURCE_EXHAUSTED
   // ("tokens-left": "0").

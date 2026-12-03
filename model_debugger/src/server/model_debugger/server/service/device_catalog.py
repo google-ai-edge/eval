@@ -210,8 +210,19 @@ def runtime_capability(
   }
   if runtime == model_store.PYTORCH:
     capability['tap'] = option_catalog.pytorch_tap(info)
-  # What the editor's Hugging Face form of the runtime says.
-  capability['huggingface'] = hf_models.form(runtime)
+  if runtime in (model_store.LITERT_LM, model_store.PYTORCH):
+    # What the editor's Hugging Face form of the runtime says.
+    capability['huggingface'] = hf_models.form(runtime)
+  else:
+    # The external runner runs on the CPU; server-configured tap selection is
+    # unavailable (runner-emitted tensors are discovered automatically).
+    capability['tap'] = {
+        'available': False,
+        'reason': (
+            f'{runtime} captures any intermediate tensors built into its'
+            ' model; none are chosen here.'
+        ),
+    }
   if info is None and notice:
     capability['notice'] = notice
   return capability
@@ -393,16 +404,40 @@ class DeviceCatalog:
     devices = self._devices.kept()
     local = next((d for d in devices if d.id == launcher.LOCAL_DEVICE_ID), None)
     available = any(not device.without_app for device in devices)
-    pytorch = local is not None and any(
+    builds = self._local_builds() if local is not None else []
+    pytorch = any(
         build.id == runner_builds.PYTORCH and build.available
-        for build in self._local_builds()
+        for build in builds
     )
+    external = next((b for b in builds if b.id == runner_builds.EXTERNAL), None)
     if available:
       reason = ''
     else:
       reason = (
           f'No device can run a runner: {_KEEP}, or connect a device '
           'with the Runner App.'
+      )
+    runtimes = [
+        runtime_capability(available, reason),
+        runtime_capability(
+            pytorch,
+            '' if pytorch else NO_PYTORCH_RUNNER,
+            self._model_servers.reported(
+                launcher.LOCAL_DEVICE_ID, runner_builds.PYTORCH
+            ),
+            runtime=model_store.PYTORCH,
+        ),
+    ]
+    if external is not None:
+      runtimes.append(
+          runtime_capability(
+              external.available,
+              external.reason,
+              self._model_servers.reported(
+                  launcher.LOCAL_DEVICE_ID, runner_builds.EXTERNAL
+              ),
+              runtime=external.runtime,
+          )
       )
     result = {
         'available': available,
@@ -419,17 +454,7 @@ class DeviceCatalog:
             }
             for model in self._models.list()
         ],
-        'runtimes': [
-            runtime_capability(available, reason),
-            runtime_capability(
-                pytorch,
-                '' if pytorch else NO_PYTORCH_RUNNER,
-                self._model_servers.reported(
-                    launcher.LOCAL_DEVICE_ID, runner_builds.PYTORCH
-                ),
-                runtime=model_store.PYTORCH,
-            ),
-        ],
+        'runtimes': runtimes,
         'tap_anchors': tap_view.anchors_capture(),
         'tap_profiles': tap_view.profiles(),
         'upload_limit_bytes': model_store.UPLOAD_LIMIT_BYTES,
