@@ -131,8 +131,6 @@ def _structure(module: nn.Module) -> tuple[Any, ...]:
 
 def _supported_call(module: nn.Module) -> bool:
   """Returns whether the module's __call__ is supported for capture."""
-  if type(module).__call__ is nn.Module.__call__:
-    return True
   # Transformers 5.17.0 delegates this shared layer wrapper unchanged to
   # nn.Module outside its checkpoint branch. Inspect already-loaded classes;
   # Transformers remains an optional caller dependency, not a runtime import.
@@ -141,17 +139,18 @@ def _supported_call(module: nn.Module) -> bool:
   layers = sys.modules.get("transformers.modeling_layers")
   # pylint: enable=line-too-long
   layer_type = getattr(layers, "GradientCheckpointingLayer", None)
-  # pylint: disable=line-too-long
-  if getattr(transformers, "__version__", None) != "5.17.0" or layer_type is None:
-    return False
-  # pylint: enable=line-too-long
-  return (
-      isinstance(module, layer_type)
-      and type(module).__call__ is layer_type.__call__
-      and getattr(super(layer_type, module).__call__, "__func__", None)
-      is nn.Module.__call__
-      and not (module.gradient_checkpointing and module.training)
-  )
+  if layer_type is not None and isinstance(module, layer_type):
+    # pylint: disable=line-too-long
+    if getattr(transformers, "__version__", None) != "5.17.0":
+      return False
+    # pylint: enable=line-too-long
+    return (
+        type(module).__call__ is layer_type.__call__
+        and getattr(super(layer_type, module).__call__, "__func__", None)
+        is nn.Module.__call__
+        and not (module.gradient_checkpointing and module.training)
+    )
+  return type(module).__call__ is nn.Module.__call__
 
 
 def _select(

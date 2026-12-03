@@ -42,7 +42,7 @@ def cache_fields(value: Any) -> tuple[tuple[str, Any], ...] | None:
   # or Mapping must remain valid even when such a version happens to be loaded.
   cache_bases = tuple(
       base
-      for name in ("Cache", "CacheLayerMixin", "LinearAttentionCacheLayerMixin")
+      for name in ("Cache", "CacheLayerMixin", "LinearAttentionCacheLayerMixin", "DummyLayer")
       if isinstance(base := getattr(cache_module, name, None), type)
   )
   if not isinstance(value, cache_bases):
@@ -71,6 +71,7 @@ def cache_fields(value: Any) -> tuple[tuple[str, Any], ...] | None:
           cache_module.DynamicLayer,
           cache_module.DynamicSlidingWindowLayer,
           getattr(cache_module, "LinearAttentionLayer", None),
+          getattr(cache_module, "DummyLayer", None),
       ):
         raise TypeError(
             f"Unsupported Cache type in DynamicCache.layers[{index}]: "
@@ -113,6 +114,8 @@ def cache_fields(value: Any) -> tuple[tuple[str, Any], ...] | None:
         ("conv_states", value.conv_states),
         ("recurrent_states", value.recurrent_states),
     )
+  elif kind is getattr(cache_module, "DummyLayer", None):
+    return ()
   else:
     raise TypeError(
         f"Unsupported Cache type: {kind.__module__}.{kind.__qualname__}"

@@ -390,7 +390,10 @@ def test_tiny_gemma_anchors_match_the_full_capture_including_the_cache():
       for r in selected.records
       if r.module == "model.language_model.layers.0" and r.edge == "in"
   }
-  assert ("kwargs", "past_key_values", "layers", 0, "keys") in layer_inputs
+  assert (
+      ("kwargs", "cache", "layers", 0, "keys") in layer_inputs
+      or ("kwargs", "past_key_values", "layers", 0, "keys") in layer_inputs
+  )
   assert ("args", 1) in layer_inputs  # per_layer_input
 
 

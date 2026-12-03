@@ -173,7 +173,17 @@ def test_the_anchors_are_the_layers_tensors_there(model, full):
         (tensor.signature, tensor.step), tensor.layer, tensor.anchor
     ]
     assert torch.equal(tensor.tensor, want), tensor
-    rows = len(_PROMPT) - 1 if tensor.signature == 'prefill' else 1
+    first_shared = getattr(
+        model.model.language_model, 'first_kv_shared_layer_idx', None
+    )
+    if (
+        tensor.signature == 'prefill'
+        and first_shared is not None
+        and tensor.layer >= first_shared
+    ):
+      rows = 1
+    else:
+      rows = len(_PROMPT) - 1 if tensor.signature == 'prefill' else 1
     assert tuple(tensor.tensor.shape) == (1, rows, 64)
     assert tensor.key == f'post_anchor_{tensor.layer}_{tensor.anchor}'
   first = found[0]
@@ -305,8 +315,11 @@ def test_a_budget_exceeded_leaves_the_turn_as_it_would_be(model, full):
   for got, want in zip(logits, expected_logits, strict=True):
     assert torch.equal(got, want)
   for got, want in zip(cache.layers, clean_cache.layers, strict=True):
-    assert torch.equal(got.keys, want.keys)
-    assert torch.equal(got.values, want.values)
+    if got.keys is None:
+      assert want.keys is None and got.values is None and want.values is None
+    else:
+      assert torch.equal(got.keys, want.keys)
+      assert torch.equal(got.values, want.values)
   # The hooks are gone: the model can be observed again.
   again = anchor_observer.Observer(model, 1 << 30)
   with torch.no_grad():

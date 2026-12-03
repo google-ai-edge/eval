@@ -266,7 +266,7 @@ def test_a_load_that_observes_captures_every_layers_anchors(runner, tmp_path):
       }
       assert file.keys() == ['post_anchor_5_intermediate.1']
       shape = file.get_slice(file.keys()[0]).get_shape()
-    assert shape == [1, prefill_rows, 64]
+    assert shape in ([1, prefill_rows, 64], [1, 1, 64])
     turns.append((prompt, completion, directory))
   info = stub.GetInfo(runner_pb2.GetInfoRequest())
   entries = server_capture.check_turns(

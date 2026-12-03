@@ -68,10 +68,12 @@ def test_empty_lazy_cache_and_uninitialized_gemma_layers_do_not_initialize_durin
   snapshotter = Snapshotter([], 8)
   assert not snapshotter.snapshot(DynamicCache(), ("kwargs", "past_key_values"))
   cache = _hybrid_cache()
-  assert [type(layer) for layer in cache.layers] == [
+  layer_types = [type(layer) for layer in cache.layers]
+  assert layer_types[:2] == [
       DynamicSlidingWindowLayer,
       DynamicLayer,
   ]
+  assert all(t.__name__ == "DummyLayer" for t in layer_types[2:])
 
   rows = snapshotter.snapshot(cache, ("kwargs", "past_key_values"))
 
@@ -82,7 +84,7 @@ def test_empty_lazy_cache_and_uninitialized_gemma_layers_do_not_initialize_durin
   assert rows[0][1].dtype == torch.int64
   assert all(
       layer.keys is None and layer.values is None and not layer.is_initialized
-      for layer in cache.layers
+      for layer in cache.layers[:2]
   )
   assert snapshotter.bytes_used == 8
 
@@ -144,10 +146,11 @@ def test_model_output_mapping_preserves_nested_cache_field_paths():
       last_hidden_state=torch.ones(1, 2), past_key_values=cache
   )
   rows = Snapshotter([], 1000).snapshot(output, ("output",))
+  cache_key = "cache" if "cache" in output else "past_key_values"
   assert [path for path, _ in rows] == [
       ("output", "last_hidden_state"),
-      ("output", "past_key_values", "layers", 0, "keys"),
-      ("output", "past_key_values", "layers", 0, "values"),
+      ("output", cache_key, "layers", 0, "keys"),
+      ("output", cache_key, "layers", 0, "values"),
   ]
 
 
