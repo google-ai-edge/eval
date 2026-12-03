@@ -150,6 +150,10 @@ class Launchers(launcher.Devices):
       held.append(build)
     try:
       if build and self._builder is not None and self._builder.can_build(build):
+        if not device.chooses_build:
+          raise RuntimeError(
+              f'{device.name} does not support custom runner builds.'
+          )
         resolved = self._builder.ensure_built(build)
         if resolved and resolved != build:
           self._builds.hold(resolved)

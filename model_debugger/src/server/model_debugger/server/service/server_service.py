@@ -366,7 +366,13 @@ class ServerService:
       launchers.record_in(space.runners)
       models = model_store.ModelStore(space)
       scans = tap_scans.TapScans(models)
-      sessions = session_store.SessionStore(space, models, scans)
+      sessions = session_store.SessionStore(
+          space,
+          models,
+          scans,
+          runner_builds_registry=runner_builds_registry,
+          runner_builder=runner_builder,
+      )
       jobs = jobs_lib.Jobs()
       captures = capture_store.CaptureStore(space, sessions)
       exports = session_archive.Exports()

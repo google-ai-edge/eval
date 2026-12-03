@@ -20,6 +20,8 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import parameterized
+from model_debugger.server.runner import runner_builder as runner_builder_lib
+from model_debugger.server.runner import runner_builds
 from model_debugger.server.session import model_store
 from model_debugger.server.session import session_store
 from model_debugger.server.session import tap_scans
@@ -63,6 +65,43 @@ def _payload(registered, **fields):
       'runs': [_run('target', registered), _run('ref', registered)],
       **fields,
   }
+
+
+class _FakeBuilder(runner_builder_lib.RunnerBuilder):
+  """Minimal RunnerBuilder double for SessionStore validation tests."""
+
+  def presets(self):
+    return [
+        runner_builder_lib.Preset(
+            'litert_lm', 'LiteRT-LM', runner_builds.TARGET_LOCAL, 'LM'
+        ),
+        runner_builder_lib.Preset(
+            'android_apk', 'LiteRT-LM', runner_builds.TARGET_ANDROID, 'Android'
+        ),
+        runner_builder_lib.Preset(
+            'custom',
+            'Custom',
+            runner_builds.TARGET_LOCAL,
+            'Custom',
+            model_mode='in_place',
+        ),
+    ]
+
+  def list_revisions(self, query=''):
+    del query
+    return []
+
+  def validate(self, preset_id, revision):
+    return runner_builder_lib.ValidationResult(
+        True, f'{preset_id}@{revision}', revision, 'OK'
+    )
+
+  def can_build(self, build_id):
+    return '@' in build_id
+
+  def ensure_built(self, build_id, on_status=None):
+    del on_status
+    return build_id
 
 
 class SessionStoreTest(parameterized.TestCase):
@@ -892,6 +931,156 @@ class SessionStoreTest(parameterized.TestCase):
           self.store.get(record['id']),
           self.store.free_id(None),
           {'session_id': record['id']},
+      )
+
+  def test_create_accepts_builder_installed_and_unlisted_specs(self):
+    """Accepts matching builder specs, unlisted specs, and Android installed."""
+    models = model_store.ModelStore(self.opened)
+    custom_dir = self.opened.root / 'custom_model'
+    custom_dir.mkdir()
+    custom_model = models.add_local_directory(custom_dir, 'Custom')
+    builder_store = session_store.SessionStore(
+        self.opened,
+        models,
+        tap_scans.TapScans(models),
+        runner_builder=_FakeBuilder(),
+    )
+
+    record = builder_store.create(
+        _payload(
+            self.model,
+            runs=[
+                _run('ref', self.model, runnerBuild='litert_lm@rev-100'),
+                _run(
+                    'target',
+                    custom_model,
+                    runtime='Custom',
+                    source='local',
+                    runnerBuild='custom@rev-200',
+                ),
+            ],
+        )
+    )
+    self.assertEqual(record['runs'][0]['runnerBuild'], 'litert_lm@rev-100')
+    self.assertEqual(record['runs'][1]['runnerBuild'], 'custom@rev-200')
+
+    android = builder_store.create(
+        _payload(
+            self.model,
+            runs=[
+                _run(
+                    'ref',
+                    self.model,
+                    device='android:serial-1',
+                    runnerBuild='android_apk@rev-100',
+                ),
+                _run(
+                    'target',
+                    self.model,
+                    device='android:serial-1',
+                    runnerBuild=runner_builds.INSTALLED,
+                ),
+            ],
+        )
+    )
+    self.assertEqual(android['runs'][0]['runnerBuild'], 'android_apk@rev-100')
+    self.assertEqual(
+        android['runs'][1]['runnerBuild'], runner_builds.INSTALLED
+    )
+
+    unlisted = builder_store.create(
+        _payload(
+            self.model,
+            runs=[
+                _run('ref', self.model, runnerBuild='unlisted@rev-100'),
+                _run('target', self.model),
+            ],
+        )
+    )
+    self.assertEqual(unlisted['runs'][0]['runnerBuild'], 'unlisted@rev-100')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='litert_preset_for_custom_runtime',
+          runtime='Custom',
+          source='local',
+          device='local',
+          build='litert_lm@rev-200',
+          pattern='is for LiteRT-LM, not Custom',
+      ),
+      dict(
+          testcase_name='custom_preset_for_litert_runtime',
+          runtime='LiteRT-LM',
+          source='upload',
+          device='local',
+          build='custom@rev-100',
+          pattern='is for Custom, not LiteRT-LM',
+      ),
+      dict(
+          testcase_name='local_preset_for_android_device',
+          runtime='LiteRT-LM',
+          source='upload',
+          device='android:serial-1',
+          build='litert_lm@rev-100',
+          pattern='targets the local computer',
+      ),
+      dict(
+          testcase_name='android_preset_for_local_device',
+          runtime='LiteRT-LM',
+          source='upload',
+          device='local',
+          build='android_apk@rev-100',
+          pattern='targets an Android device',
+      ),
+      dict(
+          testcase_name='non_builder_build_falls_back_to_standard_validation',
+          runtime='LiteRT-LM',
+          source='upload',
+          device='local',
+          build='not-a-builder-id',
+          pattern='LiteRT-LM commit',
+      ),
+      dict(
+          testcase_name='installed_rejected_on_local_device',
+          runtime='LiteRT-LM',
+          source='upload',
+          device='local',
+          build=runner_builds.INSTALLED,
+          pattern='LiteRT-LM commit',
+      ),
+  )
+  def test_create_rejects_mismatched_builder_specs(
+      self, runtime, source, device, build, pattern
+  ):
+    """Rejects builder specs whose runtime, target, or format mismatches."""
+    models = model_store.ModelStore(self.opened)
+    model = self.model
+    if runtime != 'LiteRT-LM':
+      custom_dir = self.opened.root / 'custom_model'
+      custom_dir.mkdir(exist_ok=True)
+      model = models.add_local_directory(custom_dir, runtime)
+    builder_store = session_store.SessionStore(
+        self.opened,
+        models,
+        tap_scans.TapScans(models),
+        runner_builder=_FakeBuilder(),
+    )
+    with self.assertRaisesRegex(ValueError, pattern):
+      builder_store.create(
+          _payload(
+              self.model,
+              runs=[
+                  _run(
+                      'ref',
+                      model,
+                      runtime=runtime,
+                      source=source,
+                      device=device,
+                      runnerBuild=build,
+                  ),
+                  _run('target', self.model),
+              ],
+          )
       )
 
 

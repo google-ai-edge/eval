@@ -812,7 +812,22 @@ describe('SessionEditor', () => {
     expect(editor.uploading()).toBe(null);
   });
 
-  function builderEditor() {
+  function builderEditor(options?: {
+    builds?: Array<{
+      id: string;
+      label: string;
+      runtime?: string;
+      available: boolean;
+      default?: boolean;
+      reason?: string;
+    }>;
+    validateRunnerRevision?: (req: {preset: string; revision: string}) => Promise<{
+      valid: boolean;
+      resolvedId: string;
+      label: string;
+      message: string;
+    }>;
+  }) {
     const f = fakes();
     let refreshedCapabilities = 0;
     f.runtimeMock['refreshCapabilities'] = async () => {
@@ -829,8 +844,9 @@ describe('SessionEditor', () => {
         runnerState: 'not_running',
       },
     ];
+    const builds = options?.builds ?? [];
     f.runtimeMock['buildCatalogs'] = () => ({
-      local: {deviceId: 'local', builds: [], canLaunch: false},
+      local: {deviceId: 'local', builds, canLaunch: builds.some((b) => b.available)},
     });
     f.runtimeMock['buildLoading'] = () => ({});
     const devicesMock = {
@@ -850,12 +866,14 @@ describe('SessionEditor', () => {
       runnerRevisions: async (q: string) => ({
         revisions: [{id: `ws:${q}`, label: `ws:${q}`, kind: 'workspace'}],
       }),
-      validateRunnerRevision: async ({preset, revision}: {preset: string; revision: string}) => ({
-        valid: revision === 'rev-100',
-        resolvedId: revision === 'rev-100' ? `${preset}@rev-100` : '',
-        label: revision === 'rev-100' ? 'Custom · rev-100' : '',
-        message: revision === 'rev-100' ? 'OK' : 'Unknown revision',
-      }),
+      validateRunnerRevision:
+        options?.validateRunnerRevision ??
+        (async ({preset, revision}: {preset: string; revision: string}) => ({
+          valid: revision === 'rev-100',
+          resolvedId: revision === 'rev-100' ? `${preset}@rev-100` : '',
+          label: revision === 'rev-100' ? 'Custom · rev-100' : '',
+          message: revision === 'rev-100' ? 'OK' : 'Unknown revision',
+        })),
       addLocalModel: async ({path, runtime}: {path: string; runtime: string}) => ({
         artifact: 'model-local-1',
         name: path.split('/').pop() ?? 'model',
@@ -896,6 +914,66 @@ describe('SessionEditor', () => {
     expect(ref.runnerBuild).toBe('custom@rev-100');
     expect(editor.revisionStatus()[ref.id]?.valid).toBe(true);
     expect(editor.deviceConfigurationError()).toBe('');
+
+    editor.onRevisionInput(ref, '');
+    expect(editor.revisionStatus()[ref.id]).toBeNull();
+    expect(ref.runnerBuild).toBe('');
+  });
+
+  it('restores the default available catalog build when clearing a validated revision', async () => {
+    const {editor} = builderEditor({
+      builds: [
+        {id: 'custom-old', label: 'Old', runtime: 'Custom', available: true},
+        {id: 'external:Custom', label: 'Custom', runtime: 'Custom', available: true, default: true},
+      ],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    const ref = editor.config.runs[0];
+    ref.device = 'local';
+    ref.runtime = 'Custom';
+    ref.runnerBuild = 'custom-old';
+    editor.revisionInput[ref.id] = 'rev-100';
+
+    await editor.validateRevision(ref);
+    expect(ref.runnerBuild).toBe('custom@rev-100');
+
+    editor.onRevisionInput(ref, '');
+    expect(ref.runnerBuild).toBe('external:Custom');
+    expect(editor.deviceConfigurationError()).toBe('');
+
+    // Preserves a non-default catalog selection when clearing revision text.
+    ref.runnerBuild = 'custom-old';
+    editor.onRevisionInput(ref, '');
+    expect(ref.runnerBuild).toBe('custom-old');
+  });
+
+  it('ignores a stale in-flight validation response after clearing revision input', async () => {
+    const pending = deferred<{
+      valid: boolean;
+      resolvedId: string;
+      label: string;
+      message: string;
+    }>();
+    const {editor} = builderEditor({
+      builds: [{id: 'external:Custom', label: 'Custom', runtime: 'Custom', available: true}],
+      validateRunnerRevision: () => pending.promise,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    const ref = editor.config.runs[0];
+    ref.device = 'local';
+    ref.runtime = 'Custom';
+    ref.runnerBuild = 'external:Custom';
+    editor.revisionInput[ref.id] = 'rev-100';
+
+    const validating = editor.validateRevision(ref);
+    editor.onRevisionInput(ref, '');
+    pending.resolve({valid: true, resolvedId: 'custom@rev-100', label: 'rev-100', message: 'OK'});
+    await validating;
+
+    expect(editor.revisionStatus()[ref.id]).toBeNull();
+    expect(ref.runnerBuild).toBe('external:Custom');
   });
 
   it('registers a local model folder and refreshes capabilities', async () => {

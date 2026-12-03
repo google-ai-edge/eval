@@ -105,6 +105,7 @@ import uuid
 from model_debugger.server.capture import capture_index
 from model_debugger.server.graph import layer_ops
 from model_debugger.server.runner import launcher
+from model_debugger.server.runner import runner_builder as runner_builder_lib
 from model_debugger.server.runner import runner_builds
 from model_debugger.server.session import model_store
 from model_debugger.server.session import options
@@ -647,6 +648,9 @@ class SessionStore:
       workspace_: workspace.Workspace,
       models: model_store.ModelStore,
       scans: tap_scans.TapScans,
+      *,
+      runner_builds_registry: runner_builds.RunnerBuilds | None = None,
+      runner_builder: runner_builder_lib.RunnerBuilder | None = None,
   ) -> None:
     """Loads the workspace's records.
 
@@ -655,9 +659,17 @@ class SessionStore:
         models: The models a run may name.
         scans: The scans of the models, which the points a Session observes are
           checked against.
+        runner_builds_registry: Optional `RunnerBuilds` registry whose manifest
+          build ids are accepted as valid `runnerBuild` values; when None, only
+          standard build ids are checked.
+        runner_builder: Optional on-demand runner builder whose `can_build()`
+          specs are accepted as valid `runnerBuild` values; when None, only
+          standard runner builds are accepted.
     """
     self._directory = workspace_.records
     self._models = models
+    self._runner_builds = runner_builds_registry
+    self._runner_builder = runner_builder
     self._scans = scans
     self._lock = threading.RLock()
     self._records: dict[str, dict[str, Any]] = {}
@@ -1191,6 +1203,60 @@ class SessionStore:
         'tap_points': points,
     }
 
+  def _check_builder_spec(
+      self, where: str, build: str, runtime: str, device: str
+  ) -> bool:
+    """Checks `build` against the configured RunnerBuilder, if any.
+
+    Uses `can_build()` (lightweight syntax check) rather than `validate()` to
+    avoid I/O during session creation; raises ValueError when a known preset
+    mismatches `runtime` or `device`.
+    """
+    if not build or self._runner_builder is None:
+      return False
+    if not self._runner_builder.can_build(build):
+      return False
+    preset_id = build.split('@', 1)[0]
+    preset = next(
+        (p for p in self._runner_builder.presets() if p.id == preset_id), None
+    )
+    if preset is None:
+      return True
+    if preset.runtime != runtime:
+      raise ValueError(
+          f'{where}: runner version {build!r} is for {preset.runtime}, '
+          f'not {runtime}.'
+      )
+    is_local = device == launcher.LOCAL_DEVICE_ID
+    if preset.target == runner_builds.TARGET_LOCAL and not is_local:
+      raise ValueError(
+          f'{where}: runner version {build!r} targets the local computer, '
+          f'not {device}.'
+      )
+    if preset.target == runner_builds.TARGET_ANDROID and is_local:
+      raise ValueError(
+          f'{where}: runner version {build!r} targets an Android device, '
+          f'not {device}.'
+      )
+    return True
+
+  def _catalog_accepts(self, build: str, runtime: str, device: str) -> bool:
+    """Whether `build` is the installed phone app or a registered manifest."""
+    if not build:
+      return False
+    is_local = device == launcher.LOCAL_DEVICE_ID
+    if build == runner_builds.INSTALLED:
+      return runtime == model_store.LITERT_LM and not is_local
+    if self._runner_builds is None:
+      return False
+    target = (
+        runner_builds.TARGET_LOCAL if is_local else runner_builds.TARGET_ANDROID
+    )
+    return any(
+        b.id == build and b.runtime == runtime
+        for b in self._runner_builds.list(target=target)
+    )
+
   def _run(self, side: str, run: dict[str, Any]) -> dict[str, Any]:
     """Checks one run and returns what is kept of it."""
     where = _SIDE_NAMES[side]
@@ -1238,7 +1304,11 @@ class SessionStore:
     if not clean['device']:
       raise ValueError(f'{where}: select a device.')
     build = _text(run.get(_BUILD) or '', f'{where} runner version')
-    # A runtime that reads its model in place has one runner build.
+    build_ok = self._check_builder_spec(
+        where, build, clean['runtime'], clean['device']
+    ) or self._catalog_accepts(build, clean['runtime'], clean['device'])
+    # A runtime that reads its model in place has one runner build unless an
+    # on-demand RunnerBuilder or registered manifest accepts the requested id.
     in_place = clean['runtime'] != model_store.LITERT_LM
     if in_place:
       allowed = (
@@ -1249,11 +1319,12 @@ class SessionStore:
               runner_builds.external_id(clean['runtime']),
           )
       )
-      if build not in allowed:
+      if not build_ok and build not in allowed:
         raise ValueError(f'{where}: choose the {clean["runtime"]} runner.')
     if build:
       if (
           not in_place
+          and not build_ok
           and build != runner_builds.DEVELOPMENT
           and not _COMMIT.fullmatch(build)
       ):

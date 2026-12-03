@@ -277,6 +277,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
   readonly revisionInput: Record<string, string> = {};
   readonly localModelPath: Record<string, string> = {};
   private revisionQueryTimer: ReturnType<typeof setTimeout> | null = null;
+  private revisionQuerySeq = 0;
   private readonly revisionValidateSeq: Record<string, number> = {};
   private readonly localModelSeq: Record<string, number> = {};
   /**
@@ -921,6 +922,8 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
 
   onRevisionInput(run: SessionConfig['runs'][number], value: string): void {
     this.revisionInput[run.id] = value;
+    this.revisionValidateSeq[run.id] = (this.revisionValidateSeq[run.id] ?? 0) + 1;
+    const querySeq = ++this.revisionQuerySeq;
     this.revisionStatus.update((cur) => ({...cur, [run.id]: null}));
     if (this.revisionQueryTimer) {
       clearTimeout(this.revisionQueryTimer);
@@ -928,12 +931,20 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
     const query = value.trim();
     if (!query) {
       this.builderRevisions.set(this.runnerBuilder()?.revisions ?? []);
+      const catalogBuilds = this.builds(run);
+      if (run.runnerBuild && !catalogBuilds.some((build) => build.id === run.runnerBuild)) {
+        run.runnerBuild =
+          catalogBuilds.find((build) => build.available && build.default)?.id ??
+          catalogBuilds.find((build) => build.available)?.id ??
+          '';
+        this.fitOptions(run);
+      }
       return;
     }
     this.revisionQueryTimer = setTimeout(async () => {
       try {
         const res = await this.devicesApi.runnerRevisions(query);
-        if (this.alive) {
+        if (this.alive && this.revisionQuerySeq === querySeq) {
           this.builderRevisions.set(res.revisions ?? []);
           this.changeDetector.markForCheck();
         }
