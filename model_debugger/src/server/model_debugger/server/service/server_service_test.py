@@ -29,6 +29,8 @@ from absl.testing import absltest
 import httpx
 from model_debugger.server.analysis import token_analysis
 from model_debugger.server.architectures import catalog
+from model_debugger.server.runner import runner_builder
+from model_debugger.server.runner import runner_builds
 from model_debugger.server.service import analysis_requests
 from model_debugger.server.service import server_service
 from model_debugger.server.session import jobs
@@ -1735,6 +1737,127 @@ class ServerServiceLifeTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       server_service.ServerService.create(root, launchers, None)
     self.assertTrue(launchers.stopped_all)
+
+  def test_start_collects_unreferenced_managed_runner_builds(self):
+    """Unused managed runner manifests are collected on service start."""
+    tmp = pathlib.Path(self.create_tempdir().full_path)
+    manifests = tmp / 'runners.d'
+    artifact_dir = tmp / 'kept' / 'm-stale'
+    artifact_dir.mkdir(parents=True)
+    apk = artifact_dir / 'runner.apk'
+    apk.write_bytes(b'apk')
+    runner_builds.write_manifest(
+        manifests,
+        {
+            'id': 'm-stale',
+            'target': 'android',
+            'runtime': 'LiteRT-LM',
+            'apk_path': str(apk),
+            'managed': True,
+            'artifact_dir': str(artifact_dir),
+        },
+    )
+    builds = runner_builds.RunnerBuilds(None, None, manifests=manifests)
+    launchers = fake_launchers.FakeLaunchers([fake_launchers.PHONE])
+    service = server_service.ServerService.create(
+        tmp / 'workspace', launchers, None, runner_builds_registry=builds
+    )
+    self.addCleanup(service.close)
+    self.assertFalse(artifact_dir.exists())
+    self.assertFalse((manifests / 'm-stale.json').exists())
+
+
+class _FakeBuilder(runner_builder.RunnerBuilder):
+  """Minimal RunnerBuilder double for HTTP route tests."""
+
+  def presets(self) -> list[runner_builder.Preset]:
+    return [
+        runner_builder.Preset(
+            'android_apk', 'LiteRT-LM', 'android', 'LiteRT-LM APK'
+        )
+    ]
+
+  def list_revisions(
+      self, query: str = ''
+  ) -> list[runner_builder.RevisionOption]:
+    options = [
+        runner_builder.RevisionOption('ws:current', 'current', 'workspace'),
+        runner_builder.RevisionOption('rev/100', 'rev/100', 'recent'),
+    ]
+    return [o for o in options if query.lower() in o.id.lower()]
+
+  def validate(
+      self, preset_id: str, revision: str
+  ) -> runner_builder.ValidationResult:
+    if preset_id == 'android_apk' and revision.startswith('rev/'):
+      return runner_builder.ValidationResult(
+          True, f'{preset_id}@{revision}', f'APK {revision}', 'OK'
+      )
+    return runner_builder.ValidationResult(False, message='Invalid revision')
+
+  def can_build(self, build_id: str) -> bool:
+    return '@' in build_id
+
+  def ensure_built(self, build_id: str, on_status=None) -> str:
+    del on_status
+    return build_id
+
+
+class RunnerBuilderAndLocalModelRoutesTest(
+    absltest.TestCase, unittest.IsolatedAsyncioTestCase
+):
+  """Tests of /api/runners/* and /api/models/local routes."""
+
+  async def test_builder_routes_and_dynamic_local_model_registration(self):
+    tmp = pathlib.Path(self.create_tempdir().full_path)
+    model_dir = tmp / 'my_model'
+    model_dir.mkdir()
+    (model_dir / 'weights.bin').write_bytes(b'1234')
+
+    launchers = fake_launchers.FakeLaunchers([fake_launchers.PHONE])
+    service = server_service.ServerService.create(
+        tmp / 'workspace',
+        launchers,
+        None,
+        runner_builder=_FakeBuilder(),
+    )
+    self.addCleanup(service.close)
+    transport = httpx.ASGITransport(app=service)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN
+    ) as client:
+      info = await client.get('/api/runners/builder')
+      self.assertEqual(info.status_code, 200)
+      body = info.json()
+      self.assertTrue(body['enabled'])
+      self.assertEqual(body['presets'][0]['id'], 'android_apk')
+      self.assertLen(body['revisions'], 2)
+
+      filtered = await client.get('/api/runners/revisions', params={'q': '100'})
+      self.assertEqual(
+          [r['id'] for r in filtered.json()['revisions']], ['rev/100']
+      )
+
+      ok = await client.post(
+          '/api/runners/validate',
+          json={'preset': 'android_apk', 'revision': 'rev/100'},
+      )
+      self.assertTrue(ok.json()['valid'])
+      self.assertEqual(ok.json()['resolvedId'], 'android_apk@rev/100')
+
+      bad = await client.post(
+          '/api/runners/validate',
+          json={'preset': 'android_apk', 'revision': 'nope'},
+      )
+      self.assertFalse(bad.json()['valid'])
+
+      added = await client.post(
+          '/api/models/local',
+          json={'path': str(model_dir), 'runtime': 'CustomRT'},
+      )
+      self.assertEqual(added.status_code, 200)
+      self.assertEqual(added.json()['runtime'], 'CustomRT')
+      self.assertEqual(added.json()['name'], 'my_model')
 
 
 if __name__ == '__main__':

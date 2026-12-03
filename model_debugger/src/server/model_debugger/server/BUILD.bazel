@@ -20,6 +20,7 @@ py_library(
         ":package",
         "//model_debugger/server/runner:launchers",
         "//model_debugger/server/runner:local_launcher",
+        "//model_debugger/server/runner:runner_builder",
         "//model_debugger/server/runner:runner_builds",
         "//model_debugger/server/service:server_service",
         "//model_debugger/server/session:model_graphs",

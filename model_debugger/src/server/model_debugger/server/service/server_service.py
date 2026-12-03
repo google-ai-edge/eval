@@ -40,6 +40,8 @@ import urllib.parse
 from absl import logging
 from model_debugger.server.analysis import tensor_analysis
 from model_debugger.server.runner import launcher
+from model_debugger.server.runner import runner_builder as runner_builder_lib
+from model_debugger.server.runner import runner_builds
 from model_debugger.server.service import analysis_requests
 from model_debugger.server.service import device_catalog
 from model_debugger.server.service import graph_view
@@ -298,6 +300,22 @@ def _collect_models(
       pairs.collect(kept)
 
 
+def _collect_runner_builds(
+    builds: runner_builds.RunnerBuilds | None,
+    sessions: session_store.SessionStore,
+    pinned: Collection[str] = (),
+) -> None:
+  """Deletes managed runner builds no existing Session references."""
+  if builds is None:
+    return
+  used: set[str] = set(pinned)
+  for record in sessions.list():
+    for run in record.get('runs', ()):
+      if build_id := run.get('runnerBuild'):
+        used.add(build_id)
+  builds.collect(used)
+
+
 class ServerService:
   """The server's ASGI application, guarded for loopback use."""
 
@@ -310,6 +328,8 @@ class ServerService:
       graph_timeout: float = model_graphs.DEFAULT_TIMEOUT_SECONDS,
       hosts: Collection[str] | None = LOOPBACK_HOSTS,
       local_models: Collection[tuple[pathlib.Path, str]] = (),
+      runner_builds_registry: runner_builds.RunnerBuilds | None = None,
+      runner_builder: runner_builder_lib.RunnerBuilder | None = None,
   ) -> 'ServerService':
     """Opens the workspace and its stores; launches no runner.
 
@@ -327,6 +347,10 @@ class ServerService:
         local_models: The model directories of this computer to offer, each with
           the runtime that reads it in place
           (model_store.ModelStore.add_local_directory).
+        runner_builds_registry: Optional `RunnerBuilds` registry for collecting
+          unreferenced managed runner builds; None disables managed build GC.
+        runner_builder: Optional on-demand `RunnerBuilder` exposed over
+          `/api/runners/*`; None reports `enabled: false`.
 
     Returns:
         The service, holding the workspace until close().
@@ -351,6 +375,7 @@ class ServerService:
       )
       pairs = mappings.MappingStore(space)
       _collect_models(models, sessions, graphs, pairs)
+      _collect_runner_builds(runner_builds_registry, sessions)
       # After the collection, which deletes every model no Session names.
       pinned_models = frozenset(
           models.add_local_directory(path, runtime).artifact
@@ -399,6 +424,8 @@ class ServerService:
           graphs,
           hosts,
           pinned_models=pinned_models,
+          runner_builds_registry=runner_builds_registry,
+          runner_builder=runner_builder,
       )
     except BaseException:
       if model_servers is not None:
@@ -431,6 +458,8 @@ class ServerService:
       graphs: model_graphs.ModelGraphs | None = None,
       hosts: Collection[str] | None = LOOPBACK_HOSTS,
       pinned_models: frozenset[str] = frozenset(),
+      runner_builds_registry: runner_builds.RunnerBuilds | None = None,
+      runner_builder: runner_builder_lib.RunnerBuilder | None = None,
   ) -> None:
     """Serves the stores given; close() stops the runners and the workspace.
 
@@ -450,8 +479,12 @@ class ServerService:
         ui: The built UI's directory, or None to serve the API alone.
         graphs: The models' graphs; None: their routes answer 404.
         hosts: The names requests may give as their Host; None for any.
-        pinned_models: Model artifacts kept across collections even when no
-          Session references them.
+        pinned_models: Artifact IDs registered at startup that must not be
+          deleted by `_collect_models()` when Sessions are deleted.
+        runner_builds_registry: Optional `RunnerBuilds` registry collected when
+          Sessions are deleted; None disables managed build GC.
+        runner_builder: Optional on-demand `RunnerBuilder`; None reports
+          `enabled: false` on `/api/runners/builder`.
     """
     self._workspace = workspace_
     self._scans = scans
@@ -494,6 +527,7 @@ class ServerService:
           prepared.mappings,
           {run['artifact'] for run in record['runs']} - pinned_models,
       )
+      _collect_runner_builds(runner_builds_registry, sessions)
       return record
 
     @_answers
@@ -983,6 +1017,97 @@ class ServerService:
           query if payload is None else payload,
       )
 
+    @_answers
+    async def get_runner_builder(
+        request: requests.Request,
+    ) -> responses.Response:
+      del request
+      if runner_builder is None:
+        return responses.JSONResponse(
+            {'enabled': False, 'presets': [], 'revisions': []}
+        )
+
+      def describe() -> dict[str, Any]:
+        return {
+            'enabled': True,
+            'presets': [
+                {
+                    'id': preset.id,
+                    'runtime': preset.runtime,
+                    'target': preset.target,
+                    'label': preset.label,
+                    'modelMode': preset.model_mode,
+                }
+                for preset in runner_builder.presets()
+            ],
+            'revisions': [
+                {'id': r.id, 'label': r.label, 'kind': r.kind}
+                for r in runner_builder.list_revisions('')
+            ],
+        }
+
+      return responses.JSONResponse(await run(describe))
+
+    @_answers
+    async def list_revisions(request: requests.Request) -> responses.Response:
+      query = request.query_params.get('q', '')
+      if runner_builder is None:
+        return responses.JSONResponse({'revisions': []})
+      revisions = await run(runner_builder.list_revisions, query)
+      return responses.JSONResponse({
+          'revisions': [
+              {'id': r.id, 'label': r.label, 'kind': r.kind} for r in revisions
+          ]
+      })
+
+    @_answers
+    async def validate_revision(
+        request: requests.Request,
+    ) -> responses.Response:
+      payload = await _json(request)
+      preset = payload.get('preset', '')
+      revision = payload.get('revision', '')
+      if not isinstance(preset, str) or not isinstance(revision, str):
+        raise ValueError('preset and revision must be strings.')
+      if runner_builder is None:
+        return responses.JSONResponse({
+            'valid': False,
+            'resolvedId': '',
+            'label': '',
+            'message': 'No runner builder is configured.',
+        })
+      result = await run(runner_builder.validate, preset, revision)
+      return responses.JSONResponse({
+          'valid': result.valid,
+          'resolvedId': result.resolved_id,
+          'label': result.label,
+          'message': result.message,
+      })
+
+    @_answers
+    async def add_local_model(request: requests.Request) -> responses.Response:
+      payload = await _json(request)
+      raw_path = payload.get('path', '')
+      runtime = payload.get('runtime', '')
+      if (
+          not isinstance(raw_path, str)
+          or not raw_path.strip()
+          or not isinstance(runtime, str)
+          or not runtime.strip()
+      ):
+        raise ValueError('path and runtime are required.')
+      model = await run(
+          models.add_local_directory,
+          pathlib.Path(raw_path.strip()),
+          runtime.strip(),
+      )
+      return responses.JSONResponse({
+          'artifact': model.artifact,
+          'name': model.name,
+          'runtime': model.runtime,
+          'sha256': model.sha256,
+      })
+
     api = [
         routing.Route('/api/sessions', _answers(get_sessions)),
         # A Session starts as it is created, or is not created: no
@@ -1014,6 +1139,12 @@ class ServerService:
         routing.Route('/api/devices', list_devices),
         routing.Route('/api/devices/builds', builds),
         routing.Route('/api/devices/inspect', inspect, methods=['POST']),
+        routing.Route('/api/runners/builder', get_runner_builder),
+        routing.Route('/api/runners/revisions', list_revisions),
+        routing.Route(
+            '/api/runners/validate', validate_revision, methods=['POST']
+        ),
+        routing.Route('/api/models/local', add_local_model, methods=['POST']),
         routing.Route('/api/artifacts/upload', upload, methods=['POST']),
         routing.Route(
             '/api/models/huggingface', fetch_huggingface, methods=['POST']

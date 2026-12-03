@@ -34,6 +34,7 @@ import threading
 
 from model_debugger.server.runner import launchers
 from model_debugger.server.runner import local_launcher
+from model_debugger.server.runner import runner_builder as runner_builder_lib
 from model_debugger.server.runner import runner_builds
 from model_debugger.server.service import server_service
 from model_debugger.server.session import model_graphs
@@ -139,6 +140,8 @@ class Server:
       external_models: Sequence[pathlib.Path] = (),
       external_runners: Mapping[str, tuple[str, ...]] | None = None,
       local_models: Sequence[tuple[pathlib.Path, str]] = (),
+      manifests: pathlib.Path | None = None,
+      runner_builder: runner_builder_lib.RunnerBuilder | None = None,
   ) -> 'Server':
     """Binds the port and opens the service; accepts nothing until wait().
 
@@ -170,6 +173,14 @@ class Server:
           computer, which reads its model in place; None for none.
         external_runtime: The name of the runtime it hosts.
         external_models: The model directories of this computer it runs.
+        external_runners: Additional external runners keyed by runtime name, or
+          None for none.
+        local_models: Additional `(directory, runtime)` pairs to register in
+          place at startup.
+        manifests: Directory of hot-reloaded `*.json` runner manifests; None
+          disables manifest discovery.
+        runner_builder: Optional on-demand runner builder; None disables builder
+          routes and on-demand compilation.
 
     Raises:
         PortInUseError: The port, or every default one, is in use.
@@ -187,6 +198,7 @@ class Server:
         external_runner,
         external_runtime,
         external_runners=external_runners,
+        manifests=manifests,
     )
     if external_models and not builds.external_runtime:
       raise ValueError(
@@ -200,13 +212,15 @@ class Server:
     try:
       service = server_service.ServerService.create(
           workspace if workspace is not None else default_workspace(),
-          launchers.Launchers(builds, android_app),
+          launchers.Launchers(builds, android_app, builder=runner_builder),
           ui,
           graph_timeout,
           hosts=(
               (*server_service.LOOPBACK_HOSTS, host) if check_host else None
           ),
           local_models=all_local_models,
+          runner_builds_registry=builds,
+          runner_builder=runner_builder,
       )
     except BaseException:
       listener.close()
