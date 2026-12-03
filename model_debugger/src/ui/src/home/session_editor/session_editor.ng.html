@@ -143,7 +143,7 @@
             <!-- The runner version picker: this computer sends runnerState 'not_running' and
                  offers its builds (GET /api/devices/builds); a phone sends none. Hidden for now
                  (showRunnerVersion): each side runs its runtime's default build. -->
-            @if (showRunnerVersion && runnerDevice(run.device); as device) {
+            @if (showsRunnerVersion(run) && runnerDevice(run.device); as device) {
               @if (device.runnerState) {
                 <div class="build-field">
                   @if (device.runnerState === 'not_running') {
@@ -159,11 +159,77 @@
                         [disabled]="
                           saving() ||
                           !!uploading() ||
-                          !buildCatalog(run)?.canLaunch ||
+                          (!buildCatalog(run)?.canLaunch && !builderPreset(run)) ||
                           runtime.buildLoading()[device.id]
                         "
                         (valueChange)="selectBuild(run, $event)"
                     /></label>
+                    @if (builderPreset(run); as preset) {
+                      <div class="builder-row">
+                        <input
+                          #revisionInputEl
+                          class="builder-input"
+                          type="text"
+                          [attr.list]="'revisions-' + run.id"
+                          [placeholder]="'Revision (CL, head, or workspace)'"
+                          [value]="revisionInput[run.id] || ''"
+                          [disabled]="saving() || !!uploading()"
+                          (input)="onRevisionInput(run, revisionInputEl.value)"
+                          (keydown.enter)="$event.preventDefault(); validateRevision(run)"
+                          (blur)="validateRevision(run)"
+                        />
+                        <datalist [id]="'revisions-' + run.id">
+                          @for (opt of builderRevisions(); track opt.id) {
+                            <option [value]="opt.id">{{ opt.label }}</option>
+                          }
+                        </datalist>
+                        <button
+                          type="button"
+                          mat-stroked-button
+                          class="builder-btn"
+                          [disabled]="saving() || !!uploading() || !(revisionInput[run.id] || '').trim()"
+                          (click)="validateRevision(run)"
+                        >
+                          Use
+                        </button>
+                      </div>
+                      @if (revisionStatus()[run.id]; as status) {
+                        <p
+                          class="runtime-notice"
+                          [class.builder-valid]="status.valid"
+                          [class.builder-error]="!status.valid"
+                          role="status"
+                        >
+                          {{ status.valid ? status.label + ' · ' + status.message : status.message }}
+                        </p>
+                      }
+                      @if (preset.modelMode === 'in_place') {
+                        <div class="builder-row">
+                          <input
+                            #localModelPathEl
+                            class="builder-input"
+                            type="text"
+                            [placeholder]="'Local model folder path'"
+                            [value]="localModelPath[run.id] || ''"
+                            [disabled]="saving() || !!uploading()"
+                            (input)="localModelPath[run.id] = localModelPathEl.value"
+                            (keydown.enter)="$event.preventDefault(); registerLocalModel(run)"
+                          />
+                          <button
+                            type="button"
+                            mat-stroked-button
+                            class="builder-btn"
+                            [disabled]="saving() || !!uploading() || !(localModelPath[run.id] || '').trim()"
+                            (click)="registerLocalModel(run)"
+                          >
+                            Add folder
+                          </button>
+                        </div>
+                        @if (localModelError()[run.id]; as modelErr) {
+                          <p class="runtime-notice builder-error" role="alert">{{ modelErr }}</p>
+                        }
+                      }
+                    }
                     <p class="runtime-notice" role="status">
                       {{
                         runtime.buildLoading()[device.id]

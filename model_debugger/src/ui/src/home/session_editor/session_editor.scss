@@ -613,7 +613,9 @@ footer {
 }
 
 // Candidate form actions use the primary text-action variant, not Settings density.
-:host .runtime-control > button:not(:first-child).mat-mdc-button-base.mat-mdc-button,
+:host
+  .runtime-control
+  > button:not(:first-child).mat-mdc-button-base.mat-mdc-button,
 :host .artifact-actions button.mat-mdc-button-base.mat-mdc-button {
   height: 32px;
   font: 500 13px/20px var(--me-font-family);
@@ -691,6 +693,31 @@ footer {
 }
 .build-field .runtime-notice {
   margin: 6px 0 0;
+}
+.builder-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+.builder-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--me-outline-variant-color, #dadce0);
+  background: var(--me-surface-color, transparent);
+  color: var(--me-on-surface-color, inherit);
+  font: 12px/18px var(--me-font-family);
+}
+.builder-btn {
+  flex: 0 0 auto;
+}
+.builder-valid {
+  color: #188038;
+}
+.builder-error {
+  color: #c5221f;
 }
 .fixed-build {
   font: 500 13px/20px var(--me-font-family);

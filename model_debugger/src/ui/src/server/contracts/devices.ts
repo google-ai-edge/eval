@@ -100,3 +100,37 @@ export interface RunnerBuildCatalog {
   /** A phone's Runner App: a phone offers no builds, it runs the App installed. */
   app?: RunnerApp;
 }
+/** One allowlisted build preset exposed by GET /api/runners/builder. */
+export interface RunnerBuilderPreset {
+  id: string;
+  runtime: string;
+  target: string;
+  label: string;
+  modelMode: string;
+}
+/** One suggested source revision from GET /api/runners/builder or /api/runners/revisions. */
+export interface RunnerRevisionOption {
+  id: string;
+  label: string;
+  kind: string;
+}
+/** GET /api/runners/builder. */
+export interface RunnerBuilderInfo {
+  enabled: boolean;
+  presets: RunnerBuilderPreset[];
+  revisions: RunnerRevisionOption[];
+}
+/** POST /api/runners/validate. */
+export interface RunnerValidationResult {
+  valid: boolean;
+  resolvedId: string;
+  label: string;
+  message: string;
+}
+/** POST /api/models/local. */
+export interface LocalModelRegistration {
+  artifact: string;
+  name: string;
+  runtime: string;
+  sha256: string;
+}

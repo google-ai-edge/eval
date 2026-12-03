@@ -21,6 +21,7 @@ import {TestBed} from '@angular/core/testing';
 import {MatDialog} from '@angular/material/dialog';
 import {ArtifactsApi} from '../../server/artifacts_api';
 import type {SessionConfig, SessionSummary} from '../../server/contracts/sessions';
+import {DevicesApi} from '../../server/devices_api';
 import {RuntimeService} from '../../server/runtime_service';
 import {SessionListService} from '../../server/session_list_service';
 import {JobsApi} from '../../server/jobs_api';
@@ -809,5 +810,107 @@ describe('SessionEditor', () => {
     expect(uploads, 'oversize files are rejected before any transfer starts').toBe(0);
     expect(editor.error()).toMatch(/accepts files up to/);
     expect(editor.uploading()).toBe(null);
+  });
+
+  function builderEditor() {
+    const f = fakes();
+    let refreshedCapabilities = 0;
+    f.runtimeMock['refreshCapabilities'] = async () => {
+      refreshedCapabilities++;
+    };
+    f.runtimeMock['devices'] = () => [
+      {
+        id: 'local',
+        name: 'This computer',
+        transport: 'local',
+        statusText: 'Connected',
+        choosable: allowed,
+        holder: '',
+        runnerState: 'not_running',
+      },
+    ];
+    f.runtimeMock['buildCatalogs'] = () => ({
+      local: {deviceId: 'local', builds: [], canLaunch: false},
+    });
+    f.runtimeMock['buildLoading'] = () => ({});
+    const devicesMock = {
+      runnerBuilder: async () => ({
+        enabled: true,
+        presets: [
+          {
+            id: 'custom',
+            runtime: 'Custom',
+            target: 'local',
+            label: 'Custom',
+            modelMode: 'in_place',
+          },
+        ],
+        revisions: [{id: 'head', label: 'HEAD', kind: 'head'}],
+      }),
+      runnerRevisions: async (q: string) => ({
+        revisions: [{id: `ws:${q}`, label: `ws:${q}`, kind: 'workspace'}],
+      }),
+      validateRunnerRevision: async ({preset, revision}: {preset: string; revision: string}) => ({
+        valid: revision === 'rev-100',
+        resolvedId: revision === 'rev-100' ? `${preset}@rev-100` : '',
+        label: revision === 'rev-100' ? 'Custom · rev-100' : '',
+        message: revision === 'rev-100' ? 'OK' : 'Unknown revision',
+      }),
+      addLocalModel: async ({path, runtime}: {path: string; runtime: string}) => ({
+        artifact: 'model-local-1',
+        name: path.split('/').pop() ?? 'model',
+        runtime,
+        sha256: 'abc',
+      }),
+    };
+    TestBed.configureTestingModule({
+      providers: providers(f, [{provide: DevicesApi, useValue: devicesMock}]),
+    });
+    const editor = TestBed.runInInjectionContext(() => new SessionEditor());
+    editor.ngOnInit();
+    return {editor, refreshedCount: () => refreshedCapabilities};
+  }
+
+  it('loads runner builder presets and shows the runner version picker', async () => {
+    const {editor} = builderEditor();
+    await Promise.resolve();
+    await Promise.resolve();
+    const ref = editor.config.runs[0];
+    ref.device = 'local';
+    ref.runtime = 'Custom';
+    expect(editor.showsRunnerVersion(ref)).toBe(true);
+    expect(editor.builderPreset(ref)?.id).toBe('custom');
+  });
+
+  it('validates runner builder revisions and accepts validated specs', async () => {
+    const {editor} = builderEditor();
+    await Promise.resolve();
+    await Promise.resolve();
+    const ref = editor.config.runs[0];
+    ref.device = 'local';
+    ref.runtime = 'Custom';
+    editor.revisionInput[ref.id] = 'rev-100';
+
+    await editor.validateRevision(ref);
+
+    expect(ref.runnerBuild).toBe('custom@rev-100');
+    expect(editor.revisionStatus()[ref.id]?.valid).toBe(true);
+    expect(editor.deviceConfigurationError()).toBe('');
+  });
+
+  it('registers a local model folder and refreshes capabilities', async () => {
+    const {editor, refreshedCount} = builderEditor();
+    await Promise.resolve();
+    await Promise.resolve();
+    const ref = editor.config.runs[0];
+    ref.device = 'local';
+    ref.runtime = 'Custom';
+    editor.localModelPath[ref.id] = '/tmp/my_model';
+
+    await editor.registerLocalModel(ref);
+
+    expect(ref.artifact).toBe('model-local-1');
+    expect(ref.source).toBe('local');
+    expect(refreshedCount()).toBe(1);
   });
 });

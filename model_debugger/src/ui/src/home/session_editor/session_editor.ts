@@ -36,10 +36,19 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {ArtifactsApi} from '../../server/artifacts_api';
 import type {ModelComparison} from '../../server/contracts/artifacts';
-import type {RunnerApp, RunnerBuild, RunnerDevice} from '../../server/contracts/devices';
+import type {
+  RunnerApp,
+  RunnerBuild,
+  RunnerBuilderInfo,
+  RunnerBuilderPreset,
+  RunnerDevice,
+  RunnerRevisionOption,
+  RunnerValidationResult,
+} from '../../server/contracts/devices';
 import {isTerminal} from '../../server/contracts/jobs';
 import type {RuntimeCapability} from '../../server/contracts/runtime';
 import {SessionConfig} from '../../server/contracts/sessions';
+import {DevicesApi} from '../../server/devices_api';
 import {JobsApi} from '../../server/jobs_api';
 import {RuntimeService} from '../../server/runtime_service';
 import {SessionListService} from '../../server/session_list_service';
@@ -223,6 +232,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
   readonly runtime = inject(RuntimeService);
   readonly sessions = inject(SessionListService);
   private readonly artifactsApi = inject(ArtifactsApi);
+  private readonly devicesApi = inject(DevicesApi);
   private readonly jobsApi = inject(JobsApi);
   private readonly element: ElementRef<HTMLElement> = inject(ElementRef);
   private readonly dialogs = inject(MatDialog);
@@ -247,6 +257,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
   readonly runtimes = computed(() => [
     ...new Set([
       ...(this.runtime.capabilities()?.runtimes?.map((r) => r.id) ?? ['LiteRT-LM']),
+      ...(this.runnerBuilder()?.presets?.map((p) => p.runtime) ?? []),
       ...this.sessions
         .items()
         .flatMap((s) => s.runs.map((r) => r.runtime ?? ''))
@@ -259,6 +270,15 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
    * versions are chosen again.
    */
   readonly showRunnerVersion: boolean = false;
+  private readonly runnerBuilder = signal<RunnerBuilderInfo | null>(null);
+  readonly builderRevisions = signal<RunnerRevisionOption[]>([]);
+  readonly revisionStatus = signal<Record<string, RunnerValidationResult | null>>({});
+  readonly localModelError = signal<Record<string, string>>({});
+  readonly revisionInput: Record<string, string> = {};
+  readonly localModelPath: Record<string, string> = {};
+  private revisionQueryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly revisionValidateSeq: Record<string, number> = {};
+  private readonly localModelSeq: Record<string, number> = {};
   /**
    * The per-tensor picker of each side ("Advanced · more tensor outputs") is hidden: the
    * operators inside the layers are chosen once for both sides instead (layer-ops-picker). A
@@ -279,6 +299,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
     // The devices, and with them the capabilities, as the server has them now: one may have
     // been connected since the page loaded.
     void this.refreshDevices();
+    void this.loadRunnerBuilder();
     const source = this.sessions.listing()?.configuration_template ?? this.sessions.items()[0];
     this.config = {
       tap_points: {},
@@ -316,6 +337,10 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.alive = false;
+    if (this.revisionQueryTimer) {
+      clearTimeout(this.revisionQueryTimer);
+      this.revisionQueryTimer = null;
+    }
     this.transfers.markDestroyed();
     this.cancelUpload();
     void this.cancelDownload();
@@ -665,6 +690,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
     delete run.huggingface;
     run.device = 'local';
     delete run.runnerBuild;
+    this.clearBuilderState(run.id);
     for (const key of this.optionKeys()) {
       run[key] = '';
     }
@@ -788,6 +814,10 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
         run.runnerBuild = device.runner?.build?.id ?? device.runner?.buildId;
         continue;
       }
+      const validated = this.revisionStatus()[run.id];
+      if (validated?.valid && validated.resolvedId && run.runnerBuild === validated.resolvedId) {
+        continue;
+      }
       const available = this.builds(run).filter((build) => build.available);
       const chosen = available.some((build) => build.id === run.runnerBuild);
       const fallback =
@@ -849,7 +879,141 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
     run.runnerBuild = build.id;
+    this.revisionStatus.update((cur) => ({...cur, [run.id]: null}));
     this.fitOptions(run);
+  }
+
+  showsRunnerVersion(run: SessionConfig['runs'][number]): boolean {
+    return (
+      this.showRunnerVersion ||
+      Boolean(this.runnerBuilder()?.enabled) ||
+      this.builds(run).length > 1
+    );
+  }
+
+  builderPreset(run: SessionConfig['runs'][number]): RunnerBuilderPreset | undefined {
+    const builder = this.runnerBuilder();
+    if (!builder?.enabled) {
+      return undefined;
+    }
+    const device = this.runnerDevice(run.device);
+    const target = device?.transport === 'adb' ? 'android' : 'local';
+    const runtime = run.runtime ?? 'LiteRT-LM';
+    return builder.presets.find((p) => p.runtime === runtime && p.target === target);
+  }
+
+  private async loadRunnerBuilder(): Promise<void> {
+    if (typeof this.devicesApi.runnerBuilder !== 'function') {
+      return;
+    }
+    try {
+      const info = await this.devicesApi.runnerBuilder();
+      if (!this.alive) {
+        return;
+      }
+      this.runnerBuilder.set(info);
+      this.builderRevisions.set(info.revisions ?? []);
+      this.changeDetector.markForCheck();
+    } catch {
+      // Optional endpoint; ignore when absent.
+    }
+  }
+
+  onRevisionInput(run: SessionConfig['runs'][number], value: string): void {
+    this.revisionInput[run.id] = value;
+    this.revisionStatus.update((cur) => ({...cur, [run.id]: null}));
+    if (this.revisionQueryTimer) {
+      clearTimeout(this.revisionQueryTimer);
+    }
+    const query = value.trim();
+    if (!query) {
+      this.builderRevisions.set(this.runnerBuilder()?.revisions ?? []);
+      return;
+    }
+    this.revisionQueryTimer = setTimeout(async () => {
+      try {
+        const res = await this.devicesApi.runnerRevisions(query);
+        if (this.alive) {
+          this.builderRevisions.set(res.revisions ?? []);
+          this.changeDetector.markForCheck();
+        }
+      } catch {
+        // Ignore transient autocomplete errors.
+      }
+    }, 150);
+  }
+
+  private clearBuilderState(runId: string): void {
+    this.revisionValidateSeq[runId] = (this.revisionValidateSeq[runId] ?? 0) + 1;
+    this.localModelSeq[runId] = (this.localModelSeq[runId] ?? 0) + 1;
+    this.revisionInput[runId] = '';
+    this.localModelPath[runId] = '';
+    this.revisionStatus.update((cur) => ({...cur, [runId]: null}));
+    this.localModelError.update((cur) => ({...cur, [runId]: ''}));
+  }
+
+  async validateRevision(run: SessionConfig['runs'][number]): Promise<void> {
+    const preset = this.builderPreset(run);
+    const raw = (this.revisionInput[run.id] ?? '').trim();
+    if (!preset || !raw) {
+      return;
+    }
+    const seq = (this.revisionValidateSeq[run.id] = (this.revisionValidateSeq[run.id] ?? 0) + 1);
+    try {
+      const result = await this.devicesApi.validateRunnerRevision({
+        preset: preset.id,
+        revision: raw,
+      });
+      if (!this.alive || this.revisionValidateSeq[run.id] !== seq) {
+        return;
+      }
+      this.revisionStatus.update((cur) => ({...cur, [run.id]: result}));
+      if (result.valid && result.resolvedId) {
+        run.runnerBuild = result.resolvedId;
+        this.fitOptions(run);
+      }
+      this.changeDetector.markForCheck();
+    } catch (e: unknown) {
+      if (!this.alive || this.revisionValidateSeq[run.id] !== seq) {
+        return;
+      }
+      this.revisionStatus.update((cur) => ({
+        ...cur,
+        [run.id]: {valid: false, resolvedId: '', label: '', message: errorMessage(e)},
+      }));
+    }
+  }
+
+  async registerLocalModel(run: SessionConfig['runs'][number]): Promise<void> {
+    const path = (this.localModelPath[run.id] ?? '').trim();
+    if (!path) {
+      return;
+    }
+    const seq = (this.localModelSeq[run.id] = (this.localModelSeq[run.id] ?? 0) + 1);
+    this.localModelError.update((cur) => ({...cur, [run.id]: ''}));
+    try {
+      const added = await this.devicesApi.addLocalModel({
+        path,
+        runtime: run.runtime ?? 'LiteRT-LM',
+      });
+      if (!this.alive || this.localModelSeq[run.id] !== seq) {
+        return;
+      }
+      run.artifact = added.artifact;
+      run.source = 'local';
+      delete run.huggingface;
+      run.repository = '';
+      run.revision = '';
+      run.sourceUrl = '';
+      this.localModelPath[run.id] = '';
+      await this.runtime.refreshCapabilities();
+      this.changeDetector.markForCheck();
+    } catch (e: unknown) {
+      if (!this.alive || this.localModelSeq[run.id] !== seq) {
+        return;
+      }
+      this.localModelError.update((cur) => ({...cur, [run.id]: errorMessage(e)}));
+    }
   }
 
   /**
@@ -863,6 +1027,13 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
         continue;
       }
       const side = run.id === 'ref' ? 'Reference' : 'Target';
+      const validated = this.revisionStatus()[run.id];
+      if (validated && !validated.valid) {
+        return side + ': ' + (validated.message || 'Invalid runner revision');
+      }
+      if (validated?.valid && validated.resolvedId && run.runnerBuild === validated.resolvedId) {
+        continue;
+      }
       const catalog = this.buildCatalog(run);
       if (!catalog?.canLaunch) {
         return side + ': ' + (catalog?.reason || 'No runner version can be launched');
@@ -880,6 +1051,7 @@ export class SessionEditor implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
     run.device = device.id;
+    this.clearBuilderState(run.id);
     run.runnerBuild =
       device.runnerState === 'idle'
         ? (device.runner?.build?.id ?? device.runner?.buildId)

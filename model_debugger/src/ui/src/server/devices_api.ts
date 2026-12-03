@@ -18,9 +18,17 @@
 
 import {inject, Injectable} from '@angular/core';
 import {ServerClient} from './server_client';
-import type {DeviceCandidates, RunnerBuildCatalog, RunnerDevice} from './contracts/devices';
+import type {
+  DeviceCandidates,
+  LocalModelRegistration,
+  RunnerBuildCatalog,
+  RunnerBuilderInfo,
+  RunnerDevice,
+  RunnerRevisionOption,
+  RunnerValidationResult,
+} from './contracts/devices';
 
-/** /api/devices: the devices a Runner can run on, their Runner builds, and a check of one. */
+/** /api/devices and /api/runners: devices, builds, optional builder, and local model registration. */
 @Injectable({providedIn: 'root'})
 export class DevicesApi {
   private readonly client = inject(ServerClient);
@@ -33,5 +41,26 @@ export class DevicesApi {
   /** The runner versions of a device, read without launching any. */
   deviceBuilds(id: string): Promise<RunnerBuildCatalog> {
     return this.client.get<RunnerBuildCatalog>(`devices/builds?id=${encodeURIComponent(id)}`);
+  }
+  /** Fetches optional on-demand runner builder metadata and default revisions. */
+  runnerBuilder(): Promise<RunnerBuilderInfo> {
+    return this.client.get<RunnerBuilderInfo>('runners/builder');
+  }
+  /** Lists filtered revision suggestions for the runner builder. */
+  runnerRevisions(query: string): Promise<{revisions: RunnerRevisionOption[]}> {
+    return this.client.get<{revisions: RunnerRevisionOption[]}>(
+      `runners/revisions?q=${encodeURIComponent(query)}`,
+    );
+  }
+  /** Pre-checks a `(preset, revision)` pair before launching a session. */
+  validateRunnerRevision(options: {
+    preset: string;
+    revision: string;
+  }): Promise<RunnerValidationResult> {
+    return this.client.post<RunnerValidationResult>('runners/validate', options);
+  }
+  /** Dynamically registers a local model directory for an in-place runtime. */
+  addLocalModel(options: {path: string; runtime: string}): Promise<LocalModelRegistration> {
+    return this.client.post<LocalModelRegistration>('models/local', options);
   }
 }
