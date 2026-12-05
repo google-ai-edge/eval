@@ -122,8 +122,8 @@ the check:
    build them with `TestBed`, the server and the browser's transport replaced
    by fakes (`src/server/testing/` holds the shared ones);
 6. the structure-graph prototype's checks, each run with `node` on its own:
-   `scripts/check_graph_pairs.mjs`, `check_mapping_pair_edit.mjs` and
-   `check_model_tree_metrics.mjs`. They test the plain scripts of
+   `scripts/check_model_tree_metrics.mjs`, `check_block_metrics.mjs`, and
+   `check_arch_fit.mjs`. They test the remaining plain scripts of
    `public/graph-arch-preview/`, which `ng test` does not build.
 
 `npm test -- --include <path>` runs the specs of one folder or one file, such

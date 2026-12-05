@@ -28,6 +28,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -129,6 +130,26 @@ class GraphConverterTest(absltest.TestCase):
     pid = int(self.pid.read_text())
     self.addCleanup(_kill, pid)
     return pid
+
+  def test_visualize_config_enables_tensor_names_with_fallback(self):
+    """Passes add_tensor_name_attribute=True when supported, else falls back."""
+
+    class NewConfig:
+
+      def __init__(self, add_tensor_name_attribute: bool = False):
+        self.add_tensor_name_attribute = add_tensor_name_attribute
+
+    class LegacyConfig:
+
+      def __init__(self):
+        self.legacy = True
+
+    new_adapter = types.SimpleNamespace(VisualizeConfig=NewConfig)
+    legacy_adapter = types.SimpleNamespace(VisualizeConfig=LegacyConfig)
+    self.assertTrue(
+        graph_converter._visualize_config(new_adapter).add_tensor_name_attribute
+    )
+    self.assertTrue(graph_converter._visualize_config(legacy_adapter).legacy)
 
   def test_converts_each_signature_in_a_child(self):
     """Node i of a signature is its op i; its outputs are its tensors."""
