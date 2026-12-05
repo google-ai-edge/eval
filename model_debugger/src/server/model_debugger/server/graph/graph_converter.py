@@ -62,6 +62,8 @@ import sys
 import threading
 import time
 
+from typing import Any
+
 from model_debugger.server.graph import model_graph
 from model_debugger.server.tap import litertlm_file
 from model_debugger.server.tap import structure_copy
@@ -255,6 +257,15 @@ class _UnavailableError(Exception):
   """The converter cannot be imported on this platform."""
 
 
+def _visualize_config(adapter: Any) -> Any:
+  """Builds VisualizeConfig enabling tensor_name attributes when supported."""
+  try:
+    return adapter.VisualizeConfig(add_tensor_name_attribute=True)
+  except TypeError:
+    # Older PyPI ai-edge-model-explorer-adapter wheels lack the flag.
+    return adapter.VisualizeConfig()
+
+
 def _convert_here(
     model: pathlib.Path, subgraphs: Mapping[str, int], out: pathlib.Path
 ) -> None:
@@ -285,7 +296,7 @@ def _convert_here(
     graphs = {}
     for index, path in copies.items():
       text = adapter.ConvertFlatbufferDirectlyToJson(
-          adapter.VisualizeConfig(), str(path)
+          _visualize_config(adapter), str(path)
       )
       path.unlink()
       graphs.update(
