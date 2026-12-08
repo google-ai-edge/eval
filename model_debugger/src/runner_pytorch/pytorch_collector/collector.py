@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import dataclasses
+import logging
 import sys
 import threading
 import types
@@ -35,6 +36,9 @@ from ._provenance import Op
 from ._provenance import Provenance
 from ._snapshots import Snapshotter
 from ._snapshots import walk
+from ._transformers_version import check_transformers_version
+
+logger = logging.getLogger(__name__)
 
 # Formal snapshot-data budget: ~2.1x the measured 489.5 MiB cached Gemma
 # four-forward capture. This does not limit total process memory.
@@ -131,19 +135,20 @@ def _structure(module: nn.Module) -> tuple[Any, ...]:
 
 def _supported_call(module: nn.Module) -> bool:
   """Returns whether the module's __call__ is supported for capture."""
-  # Transformers 5.17.0 delegates this shared layer wrapper unchanged to
+  # Transformers >=5.17.0 delegates this shared layer wrapper unchanged to
   # nn.Module outside its checkpoint branch. Inspect already-loaded classes;
   # Transformers remains an optional caller dependency, not a runtime import.
-  transformers = sys.modules.get("transformers")
   # pylint: disable=line-too-long
   layers = sys.modules.get("transformers.modeling_layers")
   # pylint: enable=line-too-long
   layer_type = getattr(layers, "GradientCheckpointingLayer", None)
   if layer_type is not None and isinstance(module, layer_type):
-    # pylint: disable=line-too-long
-    if getattr(transformers, "__version__", None) != "5.17.0":
+    is_compatible, reason = check_transformers_version()
+    if not is_compatible:
+      logger.warning(
+          "Rejecting GradientCheckpointingLayer capture: %s", reason
+      )
       return False
-    # pylint: enable=line-too-long
     return (
         type(module).__call__ is layer_type.__call__
         and getattr(super(layer_type, module).__call__, "__func__", None)

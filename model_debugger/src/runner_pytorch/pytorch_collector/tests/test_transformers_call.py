@@ -76,11 +76,30 @@ def test_enabling_checkpoint_branch_during_scope_cannot_publish_results():
 
 
 def test_another_transformers_version_is_not_assumed_compatible(monkeypatch):
-  """Tests another transformers version is not assumed compatible."""
+  """Tests out-of-range transformers versions are not assumed compatible."""
   monkeypatch.setattr(sys.modules['transformers'], '__version__', '0.0.0')
   with pytest.raises(CaptureError, match='custom __call__'):
     with collect(Layer()):
       pass
+
+
+def test_incompatible_transformers_version_logs_warning_and_rejects(
+    monkeypatch, caplog
+):
+  """Tests blocklisted transformers versions log a warning and are rejected."""
+  monkeypatch.setattr(sys.modules['transformers'], '__version__', '5.25.0')
+  monkeypatch.setitem(
+      sys.modules[
+          'pytorch_collector._transformers_version'
+      ].INCOMPATIBLE_TRANSFORMERS_VERSIONS,
+      '5.25.0',
+      'GradientCheckpointingLayer __call__ changed (issue #1234).',
+  )
+  with caplog.at_level('WARNING'):
+    with pytest.raises(CaptureError, match='custom __call__'):
+      with collect(Layer()):
+        pass
+  assert 'transformers==5.25.0 is known to be incompatible' in caplog.text
 
 
 def test_checkpoint_wrapper_cannot_hide_another_call_override_in_its_mro():

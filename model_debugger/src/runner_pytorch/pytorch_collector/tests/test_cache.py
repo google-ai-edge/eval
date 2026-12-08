@@ -193,13 +193,68 @@ def test_cache_tensors_reuse_parameter_filter_and_cumulative_budget():
   assert snapshotter.bytes_used == 16
 
 
-@pytest.mark.parametrize("version", ["5.16.0", "5.17.1", "5.17.0.dev0", None])
+@pytest.mark.parametrize(
+    "version",
+    [
+        "4.57.6",
+        "5.16.0",
+        "5.17.0.dev0",
+        "5.17.0a0",
+        "5.20.0foo",
+        "6.0.0",
+        "6.0.0.dev0",
+        "invalid",
+        None,
+    ],
+)
 def test_unverified_transformers_versions_are_rejected(monkeypatch, version):
   # Transformers can replace its LazyModule during later test collection.
   # Patch the live module that the runtime checks, not an earlier import.
   monkeypatch.setattr(sys.modules["transformers"], "__version__", version)
-  with pytest.raises(TypeError, match="requires transformers==5.17.0"):
+  with pytest.raises(TypeError, match="requires transformers>=5.17.0,<6.0.0"):
     Snapshotter([], 100).snapshot(DynamicCache(), ())
+
+
+@pytest.mark.parametrize("version", ["5.17.0", "5.17.1", "5.26.0"])
+def test_in_range_transformers_versions_are_accepted(monkeypatch, version):
+  monkeypatch.setattr(sys.modules["transformers"], "__version__", version)
+  assert not Snapshotter([], 8).snapshot(
+      DynamicCache(), ("kwargs", "past_key_values")
+  )
+
+
+def test_importlib_metadata_used_when_transformers_not_in_sys_modules(
+    monkeypatch,
+):
+  mod = sys.modules["pytorch_collector._transformers_version"]
+  monkeypatch.delitem(sys.modules, "transformers", raising=False)
+  monkeypatch.setattr(
+      "importlib.metadata.version",
+      lambda pkg: "5.24.1" if pkg == "transformers" else None,
+  )
+  assert mod.get_transformers_version() == "5.24.1"
+  assert mod.check_transformers_version() == (True, None)
+
+
+@pytest.mark.parametrize(
+    "version", ["5.25.0", " 5.25.0 ", "05.25.0", "5.25.0+local"]
+)
+def test_incompatible_transformers_version_logs_warning_and_raises(
+    monkeypatch, caplog, version
+):
+  monkeypatch.setattr(sys.modules["transformers"], "__version__", version)
+  monkeypatch.setitem(
+      sys.modules["pytorch_collector._transformers_version"].INCOMPATIBLE_TRANSFORMERS_VERSIONS,
+      "5.25.0",
+      "DynamicCache breaking layout regression (issue #1234).",
+  )
+  with caplog.at_level("WARNING"):
+    with pytest.raises(
+        TypeError,
+        match="is known to be incompatible.*issue #1234",
+    ):
+      Snapshotter([], 100).snapshot(DynamicCache(), ())
+  assert "is known to be incompatible" in caplog.text
 
 
 def test_unverified_cache_version_does_not_restrict_ordinary_mapping_capture(
@@ -213,7 +268,7 @@ def test_unverified_cache_version_does_not_restrict_ordinary_mapping_capture(
   snapshotter = Snapshotter([], 100)
   mapping = collections.UserDict({"x": [torch.ones(1)]})
   assert len(snapshotter.snapshot(mapping, ())) == 1
-  with pytest.raises(TypeError, match="requires transformers==5.17.0"):
+  with pytest.raises(TypeError, match="requires transformers>=5.17.0,<6.0.0"):
     snapshotter.snapshot(cache, ())
 
 

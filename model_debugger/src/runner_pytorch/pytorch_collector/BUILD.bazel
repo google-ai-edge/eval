@@ -18,6 +18,7 @@ py_library(
         "_dispatch.py",
         "_provenance.py",
         "_snapshots.py",
+        "_transformers_version.py",
         "collector.py",
         "graph.py",
     ],

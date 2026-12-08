@@ -23,12 +23,15 @@ implementations
 must be reviewed before they can be expanded here.
 """
 
+import logging
 import sys
 from typing import Any
 
 from torch import Tensor
 
-TRANSFORMERS_VERSION = "5.17.0"
+from ._transformers_version import check_transformers_version
+
+logger = logging.getLogger(__name__)
 
 
 def cache_fields(value: Any) -> tuple[tuple[str, Any], ...] | None:
@@ -48,13 +51,10 @@ def cache_fields(value: Any) -> tuple[tuple[str, Any], ...] | None:
   if not isinstance(value, cache_bases):
     return None
 
-  package = sys.modules.get("transformers")
-  version = getattr(package, "__version__", None)
-  if version != TRANSFORMERS_VERSION:
-    raise TypeError(
-        f"Cache capture requires transformers=={TRANSFORMERS_VERSION}; loaded"
-        f" version is {version!r}"
-    )
+  is_compatible, reason = check_transformers_version()
+  if not is_compatible:
+    logger.warning("Rejecting Cache capture: %s", reason)
+    raise TypeError(f"Cache capture {reason}")
 
   kind = type(value)
   if kind is cache_module.DynamicCache:
