@@ -34,7 +34,7 @@
     "plotly.js-dist-min": "3.5.1"
   },
   "devDependencies": {
-    "@angular-devkit/build-angular": "20.1.1",
+    "@angular-devkit/build-angular": "22.3.0",
     "@angular/build": "^20.1.1",
     "@angular/cli": "20.1.1",
     "@angular/compiler-cli": "20.1.2",
