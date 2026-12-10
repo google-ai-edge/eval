@@ -167,33 +167,6 @@ assert.equal(opSummary.value, 1.25e-5);
 assert.equal(opSummary.text, '1.25e-5');
 assert.equal(opSummary.available, 1);
 
-// 4. Composite nodes in mapping-pane.js show their composite operator name.
-const paneJs = fs.readFileSync(
-  new URL('../public/graph-arch-preview/mapping-pane.js', import.meta.url),
-  'utf8',
-);
-const labelStart = paneJs.indexOf('function nodeLabel(');
-const labelEnd = paneJs.indexOf('function prepare(');
-assert.ok(labelStart > 0 && labelEnd > labelStart, 'Expected nodeLabel in mapping-pane.js');
-const paneContext = {};
-vm.createContext(paneContext);
-vm.runInContext(paneJs.slice(labelStart, labelEnd), paneContext);
-assert.equal(
-  paneContext.nodeLabel({
-    label: 'stablehlo_composite',
-    attrs: [{key: 'name', value: '#vhlo.string_v1<"odml.runtime_bmm">'}],
-  }),
-  'odml.runtime_bmm',
-);
-assert.equal(
-  paneContext.nodeLabel({
-    label: 'stablehlo_composite',
-    attrs: [{key: 'name', value: 'odml.rms_norm'}],
-  }),
-  'odml.rms_norm',
-);
-assert.equal(paneContext.nodeLabel({label: 'softmax', attrs: []}), 'softmax');
-
 console.log(
-  'Layer Arch block summaries: min/max, end-anchor exclusion, empty, op-tag fallback and composite names passed.',
+  'Layer Arch block summaries: min/max, end-anchor exclusion, empty, and op-tag fallback passed.',
 );

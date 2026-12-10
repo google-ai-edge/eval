@@ -108,7 +108,7 @@
 .tensor.mapping-hover .tensor-leader{stroke:var(--scope)}
 .arch-message{position:absolute;inset:0;display:grid;place-items:center;padding:24px;color:var(--muted);font:13px/1.5 var(--sans);text-align:center;white-space:pre-line}
 .mapping-legend-key.unobserved{background:transparent;outline:1px solid currentColor;outline-offset:-1px}.mapping-legend-key.unobservable{opacity:.5}.pair-semantic-label{display:block;color:var(--muted);font:500 11px var(--sans);margin:0 0 8px}
-</style><link rel="stylesheet" href="model-tree.css?v=142"><link rel="stylesheet" href="embedded.css?v=169"><link rel="stylesheet" href="mapping-interaction.css">
+</style><link rel="stylesheet" href="model-tree.css?v=142"><link rel="stylesheet" href="embedded.css?v=169">
 <div class="app"><header class="appbar"><strong>Layer Graph</strong><span class="tag">PREVIEW 141</span><span class="spacer"></span><button id="modules-toggle" aria-expanded="false">Modules</button><button id="details-toggle" class="small-only" aria-expanded="false">Details</button><button id="theme" class="icon" aria-label="Switch theme" title="Switch theme"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18V4a8 8 0 0 1 0 16z"/></svg></button></header>
 <div class="workspace" id="workspace"><aside id="model-tree" class="model-tree" aria-label="Model modules"></aside><main class="canvas" aria-label="Interactive architecture graph"><div class="viewport" id="viewport" tabindex="0" aria-label="Graph canvas, drag empty space to pan"><div class="stage" id="stage"></div></div><nav class="crumb" id="crumb" aria-label="Graph location" hidden></nav><div class="graph-controls" role="toolbar" aria-label="Graph controls"><div class="graph-search"><span class="material-icon" aria-hidden="true">search</span><input id="graph-search" type="search" autocomplete="off" placeholder="Search nodes/blocks by regex" aria-label="Search nodes or blocks" aria-controls="graph-search-results" aria-expanded="false"><button class="search-clear" id="search-clear" aria-label="Clear search" hidden><span class="material-icon" aria-hidden="true">close</span></button></div><i class="control-divider"></i><button id="view-options" class="graph-control" aria-label="Display options" title="Display options" aria-expanded="false" aria-controls="view-options-menu"><span class="material-icon" aria-hidden="true">visibility</span></button><i class="control-divider"></i><button id="toolbar-fit" class="graph-control" aria-label="Reset graph view" title="Reset graph view · Space"><span class="material-icon" aria-hidden="true">fit_screen</span></button><i class="control-divider"></i><button id="expand-blocks" class="graph-control" aria-label="Expand all blocks" title="Expand all blocks"><span class="material-icon compact" aria-hidden="true">unfold_more_double</span></button><button id="collapse-blocks" class="graph-control" aria-label="Collapse all blocks" title="Collapse all blocks"><span class="material-icon compact" aria-hidden="true">unfold_less_double</span></button></div><div class="control-popover search-results" id="graph-search-results" role="region" aria-label="Search results" hidden></div><div class="control-popover view-options-menu" id="view-options-menu" hidden><label><input id="show-legend" type="checkbox" checked>Legends</label></div><div class="legend" aria-label="Graph legend"><table class="legacy-legend"><tbody><tr><td><i class="legend-key op-key"></i></td><td>Op</td></tr><tr><td><i class="legend-key block-key"></i></td><td>Block</td></tr><tr class="functional-block-legend" hidden><td><i class="legend-key functional-block-key"></i></td><td>Block</td></tr><tr data-legend-selected hidden><td><i class="legend-key selected-key"></i></td><td>Selected</td></tr><tr data-legend-io hidden><td><i class="legend-key input-key"></i></td><td>Input</td></tr><tr data-legend-io hidden><td><i class="legend-key output-key"></i></td><td>Output</td></tr><tr><td><i class="legend-key tensor-key-empty"><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="1"/></svg></i></td><td>No sync point</td></tr><tr><td><i class="legend-key tensor-key-set"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 .7L11 3.3v5.4L6 11.3 1 8.7V3.3z"/><path class="cube-seams" d="M1 3.3L6 6l5-2.7M6 6v5.3"/></svg></i></td><td>Sync point set</td></tr><tr><td colspan="2"><div class="legend-divider"></div></td></tr><tr class="shortcut"><td>Zoom</td><td>Ctrl+Scroll</td></tr><tr class="shortcut"><td>Pan</td><td>Drag or scroll</td></tr></tbody></table><table class="arch-legend"><tbody>
 <tr><td><i class="legend-key arch-node-key"></i></td><td>Node · structure</td></tr>
@@ -587,177 +587,33 @@ let viewportSize=null;
 new ResizeObserver(([entry])=>{const {width,height}=entry.contentRect;if(width>0&&height>0&&state.autoFit&&(state.page==='model'||state.page==='layer')){fit();}else if(viewportSize&&width>0&&height>0&&viewportSize.width>0&&viewportSize.height>0){state.x+=(width-viewportSize.width)/2;state.y+=(height-viewportSize.height)/2;applyCamera();}viewportSize={width,height};}).observe(vp);
 // Mapping remembers the Details state it replaces while the pair view is open.
 const pairViewState={detailsWasOpen:false};
-function closePairView(){if(mappingState.active)closeMapping();}
+function closePairView(){}
 $('stage').addEventListener('dblclick',e=>{const n=e.target.closest('[data-kind=layer]');if(n)navigatePage('layer',Number(n.dataset.id.slice(6)));});
-$('pair-view').addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(mappingState.active&&mappingState.draftSide)cancelDraftPair();else closePairView();return;}const pick=e.target.closest('[data-pick]');if(pick&&(e.key==='Enter'||e.key===' ')){e.preventDefault();pick.dispatchEvent(new MouseEvent('click',{bubbles:true}));}});
-// Runtime pairs are shared across semantic entries. Identical source graphs can
-// pair exact node/port identities; this does not assert equality of captured values.
-const mappingState={draftSide:null,selectionBeforeDraft:null,editing:false,active:false,context:null,graphs:{reference:null,target:null},options:{reference:[],target:[]},choices:{reference:null,target:null},selected:{reference:null,target:null},revisions:{reference:'',target:''},pairs:new Map(),views:new Map(),request:0};
-// A pair's metric is the server's value of its point at the token position: nothing is computed here.
-const mappingMetricPreview={read:pair=>realPairMetric(pair),compute(){},remove(){},setContext(){}};
-function tensorFacts(side,t){const g=mappingState.graphs[side],n=g?.nodes.find(n=>n.id===t.node),port=n?.outputsMetadata?.find(m=>m.id===t.port);return Object.fromEntries((port?.attrs||[]).map(a=>[a.key,a.value]));}
-// Four states: not observable (the server's reason), not observed, observed without a value at the
-// position (the server's reason), and a value.
-function pointMetric(side,t){const f=tensorFacts(side,t),m=analysisContext?.model;
- if(!f.point_id)return {state:'unobservable',value:null,text:'',label:'Not observable · '+(f.reason||'no tap point of the model')};
- if(f.observable==='false')return {state:'unobservable',value:null,text:'',label:'Not observable · '+(f.reason||'')};
- const tag=m?.points?.[side==='reference'?'ref':'target']?.[f.point_id];
- if(!tag)return {state:'unobserved',value:null,text:'',label:'Not observed · '+(m?.notObserved||'')};
- return tag.value===null?{state:'missing',value:null,text:'—',label:tag.title}:{state:'ready',value:tag.value,text:tag.text,bg:tag.bg,fg:tag.fg,label:tag.title};}
-function realPairMetric(p){
- if(!p?.reference||!p?.target)return {state:'unpaired',value:null,text:'',label:'Unpaired'};
- // A pair made by hand: its own row's value at the column, or the server's reason.
- if(p.origin==='manual'){const t=p.tag||{};return t.value===null||t.value===undefined?{state:'missing',value:null,text:'—',label:t.title||'No value'}:{state:'ready',value:t.value,text:t.text,bg:t.bg,fg:t.fg,label:t.title};}
- const r=mappingState.graphs.reference,t=mappingState.graphs.target;
- const same=p.reference.node===p.target.node&&p.reference.port===p.target.port&&(!r||!t||r.signature===t.signature);
- // Or the two points the server compares at the column: one anchor's, across two runtimes.
- const compared=!same&&tensorFacts('reference',p.reference).point_id&&analysisContext?.model?.pointPairs?.[tensorFacts('reference',p.reference).point_id]===tensorFacts('target',p.target).point_id;
- if(!same&&!compared)return {state:'missing',value:null,text:'—',label:'No value: the server compares a point only with the point it pairs it with on the other side'};
- return pointMetric('reference',p.reference);}
-const executionGraphs=new Map();
-function requestExecutionGraph(side,signature){const key=side+'\0'+signature;if(!executionGraphs.has(key)){let settle;const promise=new Promise((resolve,reject)=>{settle={resolve,reject};});executionGraphs.set(key,{promise,settle});parent.postMessage({channel:'intermediate-graph-arch',type:'graph-request',side:side==='reference'?'ref':'target',signature},location.origin);}return executionGraphs.get(key).promise;}
-function receiveExecutionGraph(d){const side=d.side==='ref'?'reference':'target',entry=executionGraphs.get(side+'\0'+d.signature);if(!entry)return;
- if(d.error||!d.collection?.graphs?.[0]){executionGraphs.delete(side+'\0'+d.signature);entry.settle.reject(Error(d.error||'The server sent no graph'));return;}
- const graph=d.collection.graphs[0];entry.settle.resolve({...graph,id:d.artifact+'::'+d.signature,signature:d.signature,runtime:d.collection.label,sourceGraph:d.collection.label});}
-function executionOptions(context,side){const key=side==='reference'?'ref':'target',signature=analysisContext?.model?.signatures?.[key];return signature?[{key:side+'::'+signature+'::'+context.index,label:signature,signature,side,stage:executionStage,scope:context.scope}]:[];}
-// The Mapping pane shows the block's region of the signature's graph, as the server found it: the
-// operators between the block's anchors, or the layer's with the server's reason.
-function layerRegionOf(graph,context,option){
- const m=analysisContext?.model,key=option.side==='reference'?'ref':'target',scope=m?.scopes?.[key]?.[context.index];
- if(!scope)return {...graph,nodes:[],mappingPresentation:{anchors:{}}};
- const at=m?.bindings?.[key]?.[context.index]||{},byTensor={};
- for(const [tensor,a] of Object.entries(archLayer?.anchors||{}))if(at[a.id])byTensor[tensor]=at[a.id];
- const block=m?.blocks?.[key]?.[context.index]?.[context.block];
- const region=window.skeletonArch.region(graph,scope,byTensor,context.anchor,block,block?at[block.to]:null);
- // One region per block: its automatic pairs are its own.
- return {...region,id:graph.id+'::layer_'+context.index+'::'+(context.block||'')};}
-function syncMappingMetricContext(){mappingMetricPreview.setContext(JSON.stringify([analysisContext?.stage,analysisContext?.position,analysisContext?.metricId]),analysisContext?.simulatedMetrics||[]);}
-function mappingMetricRows(){
- if(!mappingState.active)return [];
- const source=t=>t?[t.sourceGraph,t.name||t.displayLabel].filter(Boolean).join(' › '):'—',shape=t=>t?'['+t.shape.join(', ')+']':'—';
- const list=currentMappingPairs(),rows=list.map(p=>({referenceSource:source(p.reference),targetSource:source(p.target),referenceShape:shape(p.reference),targetShape:shape(p.target),referenceId:p.reference.id,targetId:p.target.id,reference:p.reference.displayLabel,target:p.target.displayLabel,referenceName:p.reference.name,targetName:p.target.name,selected:p.reference.id===mappingState.selected.reference?.id||p.target.id===mappingState.selected.target?.id,...(p.manualId?{manualId:p.manualId}:{}),metric:mappingMetricPreview.read(p)}));
- for(const side of ['reference','target']){const graph=mappingState.graphs[side];if(!graph)continue;for(const n of graph.nodes){if(!pairableMappingNode(graph,n))continue;for(const port of n.outputsMetadata||[]){const t=mappingTensor(graph,n,port);if(list.some(p=>p[side].id===t.id))continue;rows.push({referenceId:'',targetId:'',reference:'—',target:'—',referenceName:'',targetName:'',[side+'Id']:t.id,[side]:t.displayLabel,[side+'Name']:t.name,[side+'Source']:source(t),[side+'Shape']:shape(t),selected:mappingState.selected[side]?.id===t.id,metric:{state:'unpaired',text:'Unpaired',value:null,label:'Unpaired'}});}}}
- const order=side=>new Map((mappingState.graphs[side]?.nodes||[]).flatMap(n=>(n.outputsMetadata||[]).map(p=>mappingState.graphs[side].id+'::'+n.id+'::'+p.id)).map((id,index)=>[id,index]));
- const referenceOrder=order('reference'),targetOrder=order('target');
- return rows.sort((a,b)=>(referenceOrder.get(a.referenceId)??targetOrder.get(a.targetId)??Infinity)-(referenceOrder.get(b.referenceId)??targetOrder.get(b.targetId)??Infinity));
-}
-function mappingContext(anchor){
- const t=tensors[anchor],block=layerBlock(anchor);return {configurationScope:configurationScope(anchor),scope:'decoder_layer_'+state.layer,key:'decoder_layer',index:state.layer,anchor,label:t?.name||anchor,title:'Layer '+state.layer+(block.name?' · '+block.name:''),block:block.name,stage:executionStage,store:'decoder_layer_'+state.layer+'::'+executionStage+'::'+anchor};
-}
-// The block a gear opens: its own, fitted (only a gear opens the execution graph; a click on a
-// tensor selects it).
 function layerBlock(anchor){return {name:groups.find(g=>g.id===configurationScope(anchor))?.name||''};}
-function mappingPairsFor(anchor){const c=mappingContext(anchor);return (mappingState.pairs.get(c.store)||[]).filter(p=>p.anchors?.includes(c.anchor)||p.anchor===c.anchor);}
-function mappingViewKey(context){return context.scope+'::'+context.stage+(context.region?'::'+context.region:'');}
-function mappingTensor(graph,node,port){const a=Object.fromEntries((port.attrs||[]).map(a=>[a.key,a.value])),shape=String(a.tensor_shape||a.shape||''),match=shape.match(/^([^\[]*)\[(.*)\]$/),label=a.tensor_index!=null?'t'+a.tensor_index:node.id+':'+port.id;return {id:graph.id+'::'+node.id+'::'+port.id,displayLabel:label,name:a.tensor_name||a.name||label,dtype:match?.[1]||'unknown',shape:match?match[2].split(','):shape?[shape]:[],sourceGraph:node.sourceGraph||graph.sourceGraph||graph.id,node:node.id,port:port.id,boundary:false};}
-function pairableMappingNode(graph,node){return !['GraphOutputs','pseudo_const'].includes(node.label)&&(!node.id.startsWith('boundary:')&&node.label!=='GraphInputs'||!!graph.mappingPresentation?.pairInputs);}
-function identicalGraphPairs(reference,target,context){
- if(!reference||!target||reference.id!==target.id||JSON.stringify(reference.nodes)!==JSON.stringify(target.nodes))return [];
- const entry=reference.mappingPresentation?.anchors?.[context.anchor],pairs=[];
- for(const node of reference.nodes){if(!pairableMappingNode(reference,node))continue;for(const port of node.outputsMetadata||[]){const semantic=entry?.outputNode===node.id&&entry.outputPort===port.id;pairs.push({reference:mappingTensor(reference,node,port),target:mappingTensor(target,node,port),origin:'automatic',anchor:semantic?context.anchor:null,anchors:Object.entries(reference.mappingPresentation?.anchors||{}).filter(([,e])=>e.outputNode===node.id&&e.outputPort===port.id).map(([key])=>key),semanticLabel:null});}}
- return pairs;
+function openMapping(anchor){
+ hideIconTooltip();
+ const t=tensors[anchor],block=layerBlock(anchor);
+ parent.postMessage({
+  channel:'intermediate-graph-arch',
+  type:'open-mapping',
+  context:{
+   layer:state.layer,
+   block:block.name,
+   anchor:anchor||'',
+   label:t?.name||anchor||'',
+   title:'Layer '+state.layer+(block.name?' · '+block.name:''),
+   stage:executionStage,
+  },
+ },location.origin);
 }
-// Two different graphs (two models, or two runtimes) pair at the skeleton's anchors alone: each
-// anchor the server places inside both regions, its tensor on one side with its tensor on the other.
-function anchorGraphPairs(reference,target,context){
- const ra=reference.mappingPresentation?.anchors||{},ta=target.mappingPresentation?.anchors||{},pairs=[];
- for(const [key,r] of Object.entries(ra)){const t=ta[key];if(!r?.outputNode||!t?.outputNode)continue;
-  const rn=reference.nodes.find(n=>n.id===r.outputNode),tn=target.nodes.find(n=>n.id===t.outputNode),rp=rn?.outputsMetadata?.find(p=>p.id===r.outputPort),tp=tn?.outputsMetadata?.find(p=>p.id===t.outputPort);
-  if(!rp||!tp)continue;
-  pairs.push({reference:mappingTensor(reference,rn,rp),target:mappingTensor(target,tn,tp),origin:'automatic',anchor:key===context.anchor?key:null,anchors:[key],semanticLabel:null});}
- // And each semantic operator the server pairs across the two runtimes inside both regions: the two
- // points of one row of the column (pointPairs), such as LiteRT-LM's q_proj and PyTorch's module.
- const portOf=(graph,point)=>{for(const n of graph.nodes)for(const p of n.outputsMetadata||[])if((p.attrs||[]).some(a=>a.key==='point_id'&&a.value===point))return [n,p];return null;};
- const taken=new Set(pairs.map(p=>p.reference.id));
- for(const [rp,tp] of Object.entries(analysisContext?.model?.pointPairs||{})){
-  const r=portOf(reference,rp),t=portOf(target,tp);if(!r||!t)continue;
-  const tensor=mappingTensor(reference,r[0],r[1]);if(taken.has(tensor.id))continue;taken.add(tensor.id);
-  pairs.push({reference:tensor,target:mappingTensor(target,t[0],t[1]),origin:'automatic',anchor:null,anchors:[],semanticLabel:null});}
- return pairs;
-}
-const automaticPairScopes=new Set(),runtimePairScopes=new Map();
-function seedIdenticalPairs(context,reference,target){
- if(!reference||!target)return;const key=reference.id+'::'+target.id;
- if(!automaticPairScopes.has(key)){const identical=identicalGraphPairs(reference,target,context);runtimePairScopes.set(key,identical.length?identical:anchorGraphPairs(reference,target,context));automaticPairScopes.add(key);}
- // Runtime correspondence is shared by semantic entry points into the same graph pair.
- mappingState.pairs.set(context.store,runtimePairScopes.get(key));
-}
-function currentMappingPairs(){const c=mappingState.context,r=mappingState.graphs.reference,t=mappingState.graphs.target;return [...(mappingState.pairs.get(c.store)||[]).filter(p=>r&&t&&p.reference.id.startsWith(r.id+'::')&&p.target.id.startsWith(t.id+'::')&&r.nodes.some(n=>n.id===p.reference.node)&&t.nodes.some(n=>n.id===p.target.node)),...manualMappingPairs()];}
-// The pairs made by hand the server keeps for the two models whose tensors are both in the regions
-// shown: each is the server's, its value its own row's (realPairMetric).
-function manualMappingPairs(){const r=mappingState.graphs.reference,t=mappingState.graphs.target;if(!r||!t)return [];const found=[];
- for(const m of analysisContext?.model?.manualPairs||[]){if(m.ref.signature!==r.signature||m.target.signature!==t.signature)continue;
-  const rn=r.nodes.find(n=>n.id===m.ref.node&&pairableMappingNode(r,n)),tn=t.nodes.find(n=>n.id===m.target.node&&pairableMappingNode(t,n)),rp=rn?.outputsMetadata?.find(p=>p.id===m.ref.output),tp=tn?.outputsMetadata?.find(p=>p.id===m.target.output);if(!rp||!tp)continue;
-  found.push({reference:mappingTensor(r,rn,rp),target:mappingTensor(t,tn,tp),origin:'manual',manualId:m.id,anchor:null,anchors:[],semanticLabel:m.label,tag:m.tag});}
- return found;}
-function loadMappingOption(option){if(option.graph)return Promise.resolve(option.graph);return requestExecutionGraph(option.side,option.signature);}
-function mappingPalette(side){const style=getComputedStyle(document.documentElement);const palette=Object.fromEntries(['heat-low','heat-high','bg','surface','panel','group','rule','op-border','group-border','text','muted','accent','accent-wash','hatch','edge','scope','scope-wash','hover','shadow','op-hover','group-hover','icon-color','incoming','outgoing','crumb-border','crumb-bg','crumb-parent','crumb-separator'].map(k=>[k,style.getPropertyValue('--'+k).trim()]));if(side)palette.bg=style.getPropertyValue('--mapping-'+side+'-bg').trim();return palette;}
-function syncMappingPane(side,load=false){if(!mappingState.active)return;const frame=$('pair-graphs').querySelector(`[data-mapping-pane="${side}"]`);if(!frame)return;const c=mappingState.context;frame.contentWindow.postMessage({channel:'mapping-pane-v1',side,type:load?'load':'state',revision:mappingState.revisions[side],anchor:c.anchor,...(load?{graph:mappingState.graphs[side]}:{}),theme:document.documentElement.dataset.theme||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'),palette:mappingPalette(side),drafting:!!mappingState.draftSide,candidateSide:mappingState.draftSide?(mappingState.draftSide==='reference'?'target':'reference'):null,pairs:currentMappingPairs().map(p=>({reference:p.reference.id,target:p.target.id,metric:mappingMetricPreview.read(p)})),chosen:Object.fromEntries(['reference','target'].map(s=>[s,mappingState.selected[s]?.id||null]))},location.origin);}
-function syncMapping(){for(const side of ['reference','target'])syncMappingPane(side);}
-async function chooseMappingGraph(side,key){const context=mappingState.context,request=mappingState.request;mappingState.choices[side]=key||null;mappingState.draftSide=null;mappingState.selected[side]=null;mappingState.graphs[side]=null;mappingState.revisions[side]=context.store+'::'+side+'::'+(key||'empty');const revision=mappingState.revisions[side];syncMappingPane(side,true);renderMappingDetails();
- if(!key)return;const option=mappingState.options[side].find(o=>o.key===key);if(!option)return;
- try{const graph=layerRegionOf(await loadMappingOption(option),context,option);if(request!==mappingState.request||revision!==mappingState.revisions[side])return;mappingState.graphs[side]=graph;seedIdenticalPairs(context,mappingState.graphs.reference,mappingState.graphs.target);syncMappingMetricContext();rememberMappingDefaults();syncMappingPane(side,true);syncMapping();renderMappingDetails();}catch(err){if(request===mappingState.request){$('mapping-feedback').textContent=err.message;}}
-}
-function draftPairInfo(){
- if(!mappingState.draftSide)return null;
- const {reference,target}=mappingState.selected,list=currentMappingPairs(),ready=!!reference&&!!target;
- const existing=ready&&list.some(p=>p.reference.id===reference.id&&p.target.id===target.id);
- return {reference:reference?.displayLabel||'',target:target?.displayLabel||'',ready,existing,conflicts:ready?list.filter(p=>p.reference.id===reference.id||p.target.id===target.id).length:0};
-}
-function cancelDraftPair(){mappingState.draftSide=null;mappingState.selected={reference:null,target:null};mappingState.selectionBeforeDraft=null;renderMappingDetails();syncMapping();}
-function rememberMappingDefaults(){}
-// The automatic pairs are the server's and never change here: what differs from the default are
-// the pairs made by hand in this range, which Reset default asks the server to delete.
-function canResetMappingDefaults(){return manualMappingPairs().length>0;}
-function resetMappingDefaults(){
- const ids=manualMappingPairs().map(p=>p.manualId);
- if(ids.length)parent.postMessage({channel:'intermediate-graph-arch',type:'pair-delete',ids},location.origin);
- cancelDraftPair();
-}
-// A pair of two tensors not paired yet is asked of the server, which checks it, keeps it for the
-// two models and sends it back with the next context; nothing is paired here.
-function confirmDraftPair(){
- const draft=draftPairInfo();if(!draft?.ready)return;
- const {reference,target}=mappingState.selected,r=mappingState.graphs.reference,t=mappingState.graphs.target;
- if(!draft.existing&&r&&t)parent.postMessage({channel:'intermediate-graph-arch',type:'pair-save',ref:{signature:r.signature,node:reference.node,output:reference.port},target:{signature:t.signature,node:target.node,output:target.port}},location.origin);
- mappingState.draftSide=null;mappingState.selectionBeforeDraft=null;renderMappingDetails();syncMapping();
-}
-function publishMappingView(){const c=mappingState.context,notes=[...new Set(['reference','target'].map(side=>mappingState.graphs[side]?.mappingPresentation?.note).filter(Boolean))];parent.postMessage({channel:'intermediate-graph-arch',type:'mapping-view',active:mappingState.active,editing:mappingState.editing,canResetDefaults:canResetMappingDefaults(),title:[c?.title,...notes].filter(Boolean).join(' · '),anchor:c?.anchor||'',draft:draftPairInfo(),pairs:mappingMetricRows(),outputs:[]},location.origin);}
-function renderMappingNavigation(){
- document.querySelector('.appbar strong').textContent='Tensor Mapping';$('crumb').hidden=true;
- const stage=$('execution-stage-control');if(stage)stage.hidden=true;
- let close=$('mapping-close');if(!close){close=document.createElement('button');close.id='mapping-close';close.type='button';close.setAttribute('aria-label','Close Mapping and return to Arch');close.title='Close Mapping · Return to Arch';close.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';close.addEventListener('click',closeMapping);$('pair-view').append(close);}
- $('mapping-help')?.remove();
- const candidate=mappingState.draftSide?(mappingState.draftSide==='reference'?'target':'reference'):null;
- for(const side of ['reference','target']){const pane=$('pair-graphs').querySelector(`[data-mapping-pane="${side}"]`)?.parentElement;if(!pane)continue;pane.classList.toggle('choosing',side===candidate);pane.querySelector('header')?.remove();}
- let legend=$('mapping-legend');if(!legend){legend=document.createElement('aside');legend.id='mapping-legend';legend.setAttribute('aria-label','Mapping legend');$('pair-view').append(legend);}
- const cube='<svg viewBox="0 0 12 12" aria-hidden="true">'+tensorGlyph(true)+'</svg>',real=Object.values(analysisContext?.model?.points?.ref||{}).find(t=>t.value!==null),sample=real?{bgColor:real.bg,textColor:real.fg,text:real.text}:null;
- legend.innerHTML=`<div class="mapping-legend-row"><span class="mapping-legend-item"><i class="mapping-legend-key unpaired"><svg viewBox="0 0 12 12" aria-hidden="true">${tensorGlyph(false)}</svg></i>Unpaired</span><span class="mapping-legend-item"><i class="mapping-legend-key">${cube}<b>—</b></i>Paired · No metric</span><span class="mapping-legend-item"><i class="mapping-legend-key">${cube}<i class="mapping-legend-spinner"></i></i>Calculating</span><span class="mapping-legend-item"><i class="mapping-legend-key metric" style="--key-bg:${escape(sample?.bgColor||'var(--metric-empty-bg)')};--key-fg:${escape(sample?.textColor||'var(--text)')}">${cube}<b>${escape(sample?.text||'—')}</b></i>Metric available</span><span class="mapping-legend-item"><i class="mapping-legend-key unobserved">${cube}</i>Not observed</span><span class="mapping-legend-item"><i class="mapping-legend-key unobservable">${cube}</i>Not observable</span><span class="mapping-legend-item"><i class="mapping-legend-key selected">${cube}</i>Selected</span><span class="mapping-legend-item"><i class="mapping-legend-key candidate">${cube}<svg class="pair-key" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.4 5.2l1.9-1.9a3 3 0 014.3 4.3l-1.9 1.9M9.6 10.8l-1.9 1.9a3 3 0 01-4.3-4.3l1.9-1.9M5.8 10.2l4.4-4.4"/></svg></i>Pair candidate</span></div><div class="mapping-legend-row mapping-legend-actions" aria-label="Graph interactions"><span><kbd>Drag / Scroll</kbd> Pan</span><span><kbd>Ctrl + Scroll / Pinch</kbd> Zoom</span><span><kbd>Click collection</kbd> Expand / collapse</span><span><kbd>Click tensor → counterpart</kbd> Pair</span><span><kbd>Click selected / blank / Esc</kbd> Cancel</span></div>`;
- legend.title='Click one tensor, then its counterpart to pair. Press Escape to cancel a selection.';
- publishMappingView();
-}
-function hidePairDetails(){$('pair-details').hidden=true;}
-function renderMappingDetails(){
- if(!mappingState.active)return;
- $('pair-details').innerHTML='<p id="mapping-feedback" role="status"></p>';
- hidePairDetails();renderMappingNavigation();if(embedded)publishMappingDetails();
-}
-async function openMapping(anchor){const context=mappingContext(anchor);hideIconTooltip();mappingState.request++;mappingState.active=true;mappingState.editing=false;mappingState.draftSide=null;mappingState.selectionBeforeDraft=null;mappingState.graphs={reference:null,target:null};mappingState.context=context;mappingState.selected={reference:null,target:null};mappingState.signatures=JSON.stringify(analysisContext?.model?.signatures??null);mappingState.options={reference:executionOptions(context,'reference'),target:executionOptions(context,'target')};const remembered=mappingState.views.get(mappingViewKey(context))||{};
- pairViewState.detailsWasOpen=isDetailsOpen();$('pair-view').hidden=false;$('pair-view').parentElement.classList.add('pair-active');$('workspace').classList.remove('details-hidden');$('workspace').classList.add('pair-mode','show-details');$('viewport').inert=true;$('details-toggle').setAttribute('aria-expanded','true');$('details').hidden=true;$('pair-details').hidden=false;
- $('pair-graphs').innerHTML=['reference','target'].map(side=>`<section class="mapping-pane"><iframe title="${side==='reference'?'Reference':'Target'} execution graph" data-mapping-pane="${side}" src="mapping-pane.html?side=${side}&v=180"></iframe></section>`).join('');renderMappingNavigation();renderMappingDetails();for(const side of ['reference','target'])await chooseMappingGraph(side,mappingState.options[side].some(o=>o.key===remembered[side])?remembered[side]:mappingState.options[side][0]?.key||null);$('pair-view').querySelector('iframe')?.focus();
-}
-function closeMapping(){mappingState.views.set(mappingViewKey(mappingState.context),{...mappingState.choices});mappingState.request++;mappingState.active=false;mappingState.editing=false;mappingState.draftSide=null;mappingState.selectionBeforeDraft=null;hidePairDetails();publishMappingView();$('pair-view').hidden=true;$('pair-view').parentElement.classList.remove('pair-active');$('workspace').classList.remove('pair-mode');$('viewport').inert=false;setDetailsOpen(pairViewState.detailsWasOpen);draw();details();renderNavigation();$('viewport').focus();}
-window.addEventListener('message',ev=>{const d=ev.data;if(d?.channel!=='mapping-pane-v1'||ev.origin!==location.origin||!mappingState.active||!['reference','target'].includes(d.side))return;const frame=$('pair-graphs').querySelector(`[data-mapping-pane="${d.side}"]`);if(ev.source!==frame?.contentWindow)return;if(d.type==='mounted'){syncMappingPane(d.side,true);return;}if(d.revision!==mappingState.revisions[d.side])return;if(d.type==='cancel-selection'){cancelDraftPair();return;}if(d.type==='tensor'){const t=d.tensor,g=mappingState.graphs[d.side],n=g?.nodes.find(n=>n.id===t.node);if(!n||!(n.outputsMetadata||[]).some(m=>m.id===t.port)||t.id!==g.id+'::'+t.node+'::'+t.port||t.boundary)return;{
- if(!mappingState.draftSide){mappingState.selectionBeforeDraft={...mappingState.selected};mappingState.draftSide=d.side;mappingState.selected={reference:null,target:null,[d.side]:t};}
- else if(mappingState.draftSide===d.side){if(mappingState.selected[d.side]?.id===t.id){cancelDraftPair();return;}mappingState.selected={reference:null,target:null,[d.side]:t};}
- else {mappingState.selected[d.side]=t;confirmDraftPair();return;}
- }renderMappingDetails();syncMapping();}});
+function closeMapping(){}
+const mappingState={active:false};
 
 $('pair-details').addEventListener('click',ev=>{const b=ev.target.closest('[data-info-toggle]');if(!b){const value=ev.target.closest('.info-value');if(value&&(ev.target.closest('[data-value-toggle]')||value.classList.contains('has-overflow')&&!value.classList.contains('expanded'))){const expanded=value.classList.toggle('expanded'),button=value.querySelector('button');button.setAttribute('aria-expanded',String(expanded));button.setAttribute('aria-label',(expanded?'Collapse ':'Expand ')+value.dataset.valueLabel);button.innerHTML=infoIcon(expanded?'fold':'unfold');if(!expanded)measureInfoValues();}return;}const key=b.dataset.infoToggle;closedInfoSections.has(key)?closedInfoSections.delete(key):closedInfoSections.add(key);renderMappingDetails();});
 
 function highlightMappingAnchor(el){
  const anchor=el?.classList.contains('config-entry')?el.dataset.mappingAnchor:null,scope=anchor?configurationScope(anchor):null;
- $('stage').querySelectorAll('[data-mapping-anchor]').forEach(n=>n.classList.toggle('mapping-hover',!!anchor&&(scope?configurationScope(n.dataset.mappingAnchor)===scope:mappingContext(n.dataset.mappingAnchor).store===mappingContext(anchor).store)));
+ $('stage').querySelectorAll('[data-mapping-anchor]').forEach(n=>n.classList.toggle('mapping-hover',!!anchor&&configurationScope(n.dataset.mappingAnchor)===scope));
  $('stage').querySelectorAll('.fork-point').forEach(n=>n.classList.toggle('mapping-hover',!!scope&&configurationScope(n.dataset.tensor)===scope));
 }
 function focusedConfig(){return document.activeElement?.matches('.config-entry:focus-visible')?document.activeElement:null;}
@@ -769,16 +625,7 @@ $('stage').addEventListener('focusout',ev=>highlightMappingAnchor(ev.relatedTarg
 
 
 const analysisChannel='intermediate-graph-arch';
-function publishMappingDetails(){
- if(!mappingState.active)return;
- const c=mappingState.context,list=currentMappingPairs(),selected=mappingState.selected;
- const pair=selected.reference||selected.target?list.find(p=>p.reference.id===selected.reference?.id||p.target.id===selected.target?.id):list.find(p=>p.anchors?.includes(c.anchor));
- const sections=[{label:'Pairing',items:[{label:'Arch output',value:c.label},...(c.configurationScope?[{label:'Range',value:configurationLabel(c.configurationScope)}]:[]),{label:'Stage',value:c.stage==='any'?'Shared lookup':c.stage},{label:'Source',value:[mappingState.graphs.reference?.runtime||'No reference graph',mappingState.graphs.target?.runtime||'No target graph'].join(' · ')},{label:'Metric source',value:analysisContext?.model?.provenance||'No comparison data'},{label:'Pairs',value:String(list.length)},{label:'Method',value:list.every(p=>p.origin==='automatic')?'Automatic · identical graph, node and output port':'Includes pairs made by hand, kept by the server for these two models'}]}];
-
- parent.postMessage({channel:analysisChannel,type:'selection',sections},location.origin);
-}
 function publishDetails(){
- if(mappingState.active){publishMappingDetails();return;}
  const sections=[...$('details').querySelectorAll('.info-section')].map(section=>({
   label:section.querySelector('.info-header>span')?.textContent||'Details',
   tensorItems:[...section.querySelectorAll('[data-tensor-heading]')].map(item=>({label:item.getAttribute('data-tensor-heading'),children:[...item.querySelectorAll('table tr')].map(row=>({label:row.querySelector('td')?.textContent?.replace('▪','').trim()||'',value:row.querySelector('.info-value-text')?.textContent?.trim()||''}))})),
@@ -789,26 +636,17 @@ function publishDetails(){
 new MutationObserver(publishDetails).observe($('details'),{childList:true,subtree:true});
 window.addEventListener('message',event=>{
  if(event.source!==parent||event.origin!==location.origin||event.data?.channel!==analysisChannel)return;
- if(event.data.type==='mapping-action'&&mappingState.active){
-  if(event.data.action==='back')closeMapping();
-  else if(event.data.action==='confirm')confirmDraftPair();
-  else if(event.data.action==='cancel')cancelDraftPair();
-  else if(event.data.action==='reset-default')resetMappingDefaults();
-  return;
- }
  if(event.data.type==='reset-view'){
-  if(mappingState.active){for(const side of ['reference','target'])$('pair-graphs').querySelector(`[data-mapping-pane="${side}"]`)?.contentWindow.postMessage({channel:'mapping-pane-v1',side,type:'reset-view',revision:mappingState.revisions[side]},location.origin);}
-  else{closeGraphPopovers();if($('graph-world'))fit();}
+  closeGraphPopovers();if($('graph-world'))fit();
   return;
  }
- if(event.data.type==='execution-graph'){receiveExecutionGraph(event.data);return;}
  if(event.data.type!=='context')return;
- const data=event.data;analysisContext=data;syncMappingMetricContext();
+ const data=event.data;analysisContext=data;
  document.querySelector('.legend').hidden=data.legend===false;
  if(data.palette){if(data.palette.reference)document.documentElement.style.setProperty('--mapping-reference-bg',data.palette.reference);if(data.palette.target)document.documentElement.style.setProperty('--mapping-target-bg',data.palette.target);document.documentElement.style.setProperty('--host-canvas',data.palette.canvas);document.documentElement.style.setProperty('--host-list',data.palette.list);document.documentElement.style.setProperty('--host-scroll-thumb',data.palette.scrollThumb);document.documentElement.style.setProperty('--heat-low',data.palette.low);document.documentElement.style.setProperty('--heat-high',data.palette.high);}executionStage=data.stage==='prefill'?'prefill':'decode';
  document.documentElement.dataset.theme=data.theme==='dark'?'dark':'light';
  window.GEMMA_METRIC_DEMO={values:{}, stage:executionStage, summary:data.summary==='min'?'min':'max',layers:{decoder_stack:data.layers||[]},color:value=>data.colors?.[String(value)]||{bgColor:'transparent',textColor:'var(--muted)'},format:value=>data.formatted?.[String(value)]||String(value)};
- modelTree?.refresh();activateLayer(state.layer);if(mappingState.active){if(mappingState.context.stage!=='any'&&mappingState.context.stage!==executionStage||mappingState.signatures!==JSON.stringify(data.model?.signatures??null)){openMapping(mappingState.context.anchor);return;}syncMapping();renderMappingDetails();return;}if(!showStart()){draw();details();if(state.autoFit)fit();}
+ modelTree?.refresh();activateLayer(state.layer);if(!showStart()){draw();details();if(state.autoFit)fit();}
 });
 // The first page: the first listed layer's Arch, or, for a model without a template, the server's text.
 function showStart(){if(mappingState.active||state.page==='layer'&&archLayer)return false;if(archReady()&&stageLayerIds().length){modelTree?.open('layer:'+stageLayerIds()[0]);return true;}state.page='message';draw();details();return true;}
