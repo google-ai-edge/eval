@@ -20,6 +20,7 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  computed,
   effect,
   inject,
   input,
@@ -28,7 +29,14 @@ import {
   viewChild,
 } from '@angular/core';
 import type {ExecutionGraphCollection} from '../../server/contracts/artifacts';
-import type {GraphArchModel, GraphSide} from './graph_arch_data';
+import type {GraphArchBinding, GraphArchModel, GraphSide} from './graph_arch_data';
+import {MappingGraphView} from './mapping_graph_view';
+import {
+  sliceExecutionGraphRegion,
+  type ExecutionGraphInput,
+  type MappingContext,
+  type MappingRegionGraph,
+} from './mapping_model';
 
 export interface GraphArchContext {
   stage: string;
@@ -112,16 +120,54 @@ export interface GraphMappingView {
   } | null;
 }
 
-/** The Graph Diff, a same-origin page in a frame. It receives the server's values at the selected
- *  position and the model's skeleton, and asks for each execution graph it shows. */
+const EMPTY_MAPPING_VIEW: GraphMappingView = {
+  active: false,
+  editing: false,
+  title: '',
+  anchor: '',
+  outputs: [],
+};
+
+interface DeliveredSideGraph {
+  graph?: ExecutionGraphInput;
+  error?: string;
+}
+
+/**
+ * The Graph Diff host: shows the Layer List and Layer Arch in a same-origin
+ * frame, and mounts the native Angular `MappingGraphView` (backed by a single
+ * 2-pane `<model-explorer-visualizer>`) directly in the DOM when inspecting a
+ * block's execution graph.
+ */
 @Component({
   selector: 'intermediate-graph-arch',
-  template: `<iframe
-    #frame
-    title="Graph Diff architecture"
-    src="graph-arch-preview/index.html?v=159"
-    (load)="sync()"
-  ></iframe>`,
+  imports: [MappingGraphView],
+  template: `
+    <iframe
+      #frame
+      title="Graph Diff architecture"
+      src="graph-arch-preview/index.html?v=160"
+      [hidden]="!!activeMapping()"
+      (load)="sync()"
+    ></iframe>
+    @if (activeMapping(); as mappingCtx) {
+      <mapping-graph-view
+        #mappingView
+        [context]="mappingCtx"
+        [model]="context().model"
+        [refRegion]="refRegion()"
+        [targetRegion]="targetRegion()"
+        [legend]="context().legend !== false"
+        [loading]="mappingLoading()"
+        [error]="mappingError()"
+        (closeMapping)="closeMapping()"
+        (pairSave)="pairSave.emit($event)"
+        (pairDelete)="pairDelete.emit($event)"
+        (mappingChange)="mapping.set($event)"
+        (selectionChange)="selection.emit($event)"
+      />
+    }
+  `,
   styles: [
     `
       :host {
@@ -146,37 +192,155 @@ export class IntermediateGraphArch {
   /** A pair made by hand, to save; and pairs made by hand, by id, to delete. */
   readonly pairSave = output<GraphPairSave>();
   readonly pairDelete = output<string[]>();
-  readonly mapping = signal<GraphMappingView>({
-    active: false,
-    editing: false,
-    title: '',
-    anchor: '',
-    outputs: [],
-  });
+  readonly mapping = signal<GraphMappingView>(EMPTY_MAPPING_VIEW);
+
+  readonly activeMapping = signal<MappingContext | null>(null);
+  private readonly deliveredGraphs = signal<Record<string, DeliveredSideGraph>>({});
+  private readonly requestedKeys = new Set<string>();
+
   private readonly frame = viewChild<ElementRef<HTMLIFrameElement>>('frame');
+  private readonly mappingView = viewChild<MappingGraphView>('mappingView');
   private readonly channel = 'intermediate-graph-arch';
+
+  private sideDelivery(side: GraphSide): DeliveredSideGraph | undefined {
+    const signature = this.context().model?.signatures?.[side];
+    if (!signature) {
+      return undefined;
+    }
+    return this.deliveredGraphs()[`${side}\0${signature}`];
+  }
+
+  readonly mappingLoading = computed<boolean>(() => {
+    const ctx = this.activeMapping();
+    const sigs = this.context().model?.signatures;
+    if (!ctx || !sigs) {
+      return false;
+    }
+    const waiting = (side: GraphSide): boolean => !!sigs[side] && !this.sideDelivery(side);
+    return waiting('ref') || waiting('target');
+  });
+
+  readonly mappingError = computed<string>(() => {
+    if (!this.activeMapping()) {
+      return '';
+    }
+    return this.sideDelivery('ref')?.error || this.sideDelivery('target')?.error || '';
+  });
+
+  readonly refRegion = computed<MappingRegionGraph | null>(() => this.sliceRegion('ref'));
+  readonly targetRegion = computed<MappingRegionGraph | null>(() => this.sliceRegion('target'));
+
+  private sliceRegion(side: GraphSide): MappingRegionGraph | null {
+    const ctx = this.activeMapping();
+    const model = this.context().model;
+    const delivered = this.sideDelivery(side)?.graph;
+    if (!ctx || !model || !delivered) {
+      return null;
+    }
+    const scope = model.scopes?.[side]?.[ctx.layer];
+    const bindingsAtLayer = model.bindings?.[side]?.[ctx.layer] ?? {};
+    const anchors: Record<string, GraphArchBinding> = {};
+    for (const [id, binding] of Object.entries(bindingsAtLayer)) {
+      anchors[id] = binding;
+    }
+    const block = model.blocks?.[side]?.[ctx.layer]?.[ctx.block];
+    const endBinding = block && block.to ? (bindingsAtLayer[block.to] ?? null) : null;
+    return sliceExecutionGraphRegion({
+      graph: delivered,
+      layer: ctx.layer,
+      blockName: ctx.block,
+      scope,
+      anchors,
+      entryAnchor: ctx.anchor,
+      block,
+      endBinding,
+    });
+  }
+
+  openMapping(ctx: MappingContext): void {
+    this.activeMapping.set(ctx);
+    this.requestMissingGraphs();
+  }
+
+  closeMapping(): void {
+    this.activeMapping.set(null);
+    this.mapping.set(EMPTY_MAPPING_VIEW);
+  }
+
   mappingAction(
     action: 'back' | 'edit' | 'output' | 'confirm' | 'cancel' | 'reset-default',
-    anchor?: string,
+    _anchor?: string,
   ): void {
-    this.frame()?.nativeElement.contentWindow?.postMessage(
-      {channel: this.channel, type: 'mapping-action', action, anchor},
-      location.origin,
-    );
+    const view = this.mappingView();
+    if (!this.activeMapping() || !view) {
+      return;
+    }
+    if (action === 'back') {
+      this.closeMapping();
+    } else if (action === 'confirm') {
+      view.confirmDraft();
+    } else if (action === 'cancel') {
+      view.cancelDraft();
+    } else if (action === 'reset-default') {
+      view.resetDefaults();
+    }
   }
-  /** Hands the frame an execution graph it asked for. */
+
+  /** Hands the host an execution graph it asked for. */
   deliverGraph(delivery: GraphDelivery): void {
-    this.frame()?.nativeElement.contentWindow?.postMessage(
-      {channel: this.channel, type: 'execution-graph', ...delivery},
-      location.origin,
-    );
+    const key = `${delivery.side}\0${delivery.signature}`;
+    if (delivery.error || !delivery.collection?.graphs?.[0]) {
+      this.requestedKeys.delete(key);
+      this.deliveredGraphs.update((map) => ({
+        ...map,
+        [key]: {error: delivery.error || 'The server sent no graph'},
+      }));
+      return;
+    }
+    const graph = delivery.collection.graphs[0];
+    this.deliveredGraphs.update((map) => ({
+      ...map,
+      [key]: {
+        graph: {
+          id: `${delivery.artifact}::${delivery.signature}`,
+          signature: delivery.signature,
+          runtime: delivery.collection!.label,
+          sourceGraph: delivery.collection!.label,
+          nodes: graph.nodes,
+        },
+      },
+    }));
   }
+
   resetView(): void {
+    if (this.activeMapping()) {
+      this.mappingView()?.resetView();
+      return;
+    }
     this.frame()?.nativeElement.contentWindow?.postMessage(
       {channel: this.channel, type: 'reset-view'},
       location.origin,
     );
   }
+
+  private requestMissingGraphs(): void {
+    const sigs = this.context().model?.signatures;
+    if (!sigs) {
+      return;
+    }
+    for (const side of ['ref', 'target'] as const) {
+      const signature = sigs[side];
+      if (!signature) {
+        continue;
+      }
+      const key = `${side}\0${signature}`;
+      if (!this.deliveredGraphs()[key] && !this.requestedKeys.has(key)) {
+        this.requestedKeys.add(key);
+        this.graphRequest.emit({side, signature});
+      }
+    }
+  }
+
   private surfaceColor(variable: string): string {
     const frame = this.frame()?.nativeElement;
     if (!frame?.parentElement) {
@@ -189,6 +353,7 @@ export class IntermediateGraphArch {
     probe.remove();
     return color;
   }
+
   sync(): void {
     const frame = this.frame()?.nativeElement;
     if (!frame?.contentWindow) {
@@ -214,11 +379,16 @@ export class IntermediateGraphArch {
       location.origin,
     );
   }
+
   constructor() {
     effect(() => {
       this.context();
       this.sync();
+      if (this.activeMapping()) {
+        this.requestMissingGraphs();
+      }
     });
+
     const receive = (event: MessageEvent): void => {
       if (
         event.origin !== location.origin ||
@@ -228,78 +398,30 @@ export class IntermediateGraphArch {
         return;
       }
       if (event.data.type === 'ready') {
-        this.mapping.set({active: false, editing: false, title: '', anchor: '', outputs: []});
+        this.closeMapping();
         this.sync();
-      }
-      if (event.data.type === 'graph-request') {
-        const side = event.data.side;
-        const signature = event.data.signature;
-        if ((side === 'ref' || side === 'target') && typeof signature === 'string') {
-          this.graphRequest.emit({side, signature: signature.slice(0, 200)});
-        }
         return;
       }
-      if (event.data.type === 'pair-save') {
-        const tensor = (value: unknown): GraphPairTensor | null => {
-          if (!value || typeof value !== 'object') {
-            return null;
-          }
-          const record = value as Record<string, unknown>;
-          return typeof record['signature'] === 'string' &&
-            typeof record['node'] === 'string' &&
-            typeof record['output'] === 'string'
-            ? {
-                signature: record['signature'].slice(0, 200),
-                node: record['node'].slice(0, 200),
-                output: record['output'].slice(0, 200),
-              }
-            : null;
-        };
-        const ref = tensor(event.data.ref);
-        const target = tensor(event.data.target);
-        if (ref && target) {
-          this.pairSave.emit({ref, target});
+      if (event.data.type === 'open-mapping' && event.data.context) {
+        const raw = event.data.context as Record<string, unknown>;
+        const layer = Number(raw['layer']);
+        if (!Number.isFinite(layer)) {
+          return;
         }
-        return;
-      }
-      if (event.data.type === 'pair-delete') {
-        const ids = Array.isArray(event.data.ids)
-          ? event.data.ids
-              .filter((id: unknown): id is string => typeof id === 'string')
-              .slice(0, 512)
-          : [];
-        if (ids.length) {
-          this.pairDelete.emit(ids);
-        }
-        return;
-      }
-      if (event.data.type === 'mapping-view') {
-        this.mapping.set({
-          active: event.data.active === true,
-          editing: event.data.editing === true,
-          canResetDefaults: event.data.canResetDefaults === true,
-          // The block's title, with the server's reason when it is its layer's operators.
-          title: String(event.data.title ?? '').slice(0, 1000),
-          anchor: String(event.data.anchor ?? '').slice(0, 200),
-          draft: event.data.draft ?? null,
-          pairs: Array.isArray(event.data.pairs)
-            ? event.data.pairs.filter(
-                (pair: GraphTensorPair) =>
-                  typeof pair?.referenceId === 'string' && typeof pair?.targetId === 'string',
-              )
-            : [],
-          outputs: Array.isArray(event.data.outputs)
-            ? event.data.outputs
-                .slice(0, 30)
-                .filter(
-                  (item: {id: string; label: string}) =>
-                    typeof item?.id === 'string' && typeof item?.label === 'string',
-                )
-            : [],
+        this.openMapping({
+          layer,
+          block: String(raw['block'] ?? '').slice(0, 200),
+          anchor: String(raw['anchor'] ?? '').slice(0, 200),
+          label: String(raw['label'] ?? '').slice(0, 200),
+          title: String(raw['title'] ?? '').slice(0, 400),
+          stage: String(raw['stage'] ?? this.context().stage).slice(0, 40),
         });
         return;
       }
       if (event.data.type !== 'selection' || !Array.isArray(event.data.sections)) {
+        return;
+      }
+      if (this.activeMapping()) {
         return;
       }
       const sections: GraphArchSection[] = event.data.sections

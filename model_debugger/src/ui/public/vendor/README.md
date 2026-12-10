@@ -1,13 +1,14 @@
 # Model Explorer Visualizer Assets
 
-Model Explorer visualizer 0.1.2 worker and static files (`model-explorer/`):
+Self-contained single-file `<model-explorer-visualizer>` Custom Element bundle
+(`model-explorer/main_browser.js`):
 
-- Source: npm package `ai-edge-model-explorer-visualizer@0.1.2`
-  (sha1 `03787282b2751df9f751ec78e9751ee8729e28ad`), `package/dist/worker.js`
-  and `package/dist/static_files/`, copied unchanged.
+- Source: `https://github.com/google-ai-edge/model-explorer` (built via
+  `scripts/build_npm.sh`, `src/ui/custom_element_npm/dist/main_browser.js`,
+  which inlines the worker, CSS, Material Icons font, and font atlases for
+  zero-fetch Shadow DOM hosting).
 - License: `../licenses/model-explorer.txt` (Apache-2.0).
-- Loaded by the Intermediate Tensors graph view's mapping pane
-  (`graph-arch-preview/mapping-pane.js`), whose renderer bundle is
-  `graph-arch-preview/pair-renderer.js`.
-- SHA256 of `worker.js`:
-  `f857968b63b0a40fb48ed2d63d50e86a73be943c558f4098fd44855735efd738`.
+- Loaded lazily by `src/analyses/intermediate_tensors/model_explorer_loader.ts`
+  for `MappingGraphView`.
+- SHA256 of `main_browser.js`:
+  `6a0705d819e5349a882132b8126a962477e9ffacaabd6658e24a0ebb2158d024`.

@@ -1153,79 +1153,49 @@ describe('IntermediateGraphArch', () => {
       location.origin,
     );
 
-    // Handle 'graph-request' and ignore invalid sides.
-    dispatchFrameMessage(frameWindow, {
-      channel: 'intermediate-graph-arch',
-      type: 'graph-request',
-      side: 'invalid',
-      signature: 'decode',
+    // Handle 'open-mapping': mounts native MappingGraphView and requests execution graphs.
+    fixture.componentRef.setInput('context', {
+      ...baseContext,
+      model: {
+        signatures: {ref: 'decode', target: 'decode'},
+        scopes: {ref: {0: 'layer_0'}, target: {0: 'layer_0'}},
+        bindings: {ref: {}, target: {}},
+        blocks: {ref: {}, target: {}},
+        points: {ref: {}, target: {}},
+        pointPairs: {},
+        manualPairs: [],
+        provenance: '',
+      } as unknown as GraphArchContext['model'],
     });
-    dispatchFrameMessage(frameWindow, {
-      channel: 'intermediate-graph-arch',
-      type: 'graph-request',
-      side: 'target',
-      signature: 'decode',
-    });
-    expect(graphRequests).toEqual([{side: 'target', signature: 'decode'}]);
+    fixture.detectChanges();
 
-    // Handle 'pair-save' and 'pair-delete' with payload validation.
     dispatchFrameMessage(frameWindow, {
       channel: 'intermediate-graph-arch',
-      type: 'pair-save',
-      ref: {signature: 'decode', node: '10', output: '0'},
-      target: {signature: 'decode', node: 99, output: '0'},
-    });
-    dispatchFrameMessage(frameWindow, {
-      channel: 'intermediate-graph-arch',
-      type: 'pair-save',
-      ref: {signature: 'decode', node: '10', output: '0'},
-      target: {signature: 'decode', node: '12', output: '0'},
-    });
-    expect(pairSaves).toEqual([
-      {
-        ref: {signature: 'decode', node: '10', output: '0'},
-        target: {signature: 'decode', node: '12', output: '0'},
+      type: 'open-mapping',
+      context: {
+        layer: 0,
+        block: 'Attention',
+        anchor: 'attn',
+        label: 'Attention output',
+        title: 'Layer 0 · Attention',
+        stage: 'decode',
       },
+    });
+    fixture.detectChanges();
+    expect(arch.activeMapping()?.block).toBe('Attention');
+    expect(graphRequests).toEqual([
+      {side: 'ref', signature: 'decode'},
+      {side: 'target', signature: 'decode'},
     ]);
+    expect(fixture.nativeElement.querySelector('mapping-graph-view')).not.toBeNull();
 
-    dispatchFrameMessage(frameWindow, {
-      channel: 'intermediate-graph-arch',
-      type: 'pair-delete',
-      ids: ['p1', 42, 'p2'],
-    });
-    expect(pairDeletes).toEqual([['p1', 'p2']]);
-
-    // Handle 'mapping-view' and 'selection'.
-    dispatchFrameMessage(frameWindow, {
-      channel: 'intermediate-graph-arch',
-      type: 'mapping-view',
-      active: true,
-      editing: false,
-      canResetDefaults: true,
-      title: 'Layer 0 · Attention',
-      anchor: 'attn',
-      pairs: [
-        {
-          referenceId: 'r1',
-          targetId: 't1',
-          reference: 'q_proj',
-          target: 'q_proj',
-          referenceName: 'q',
-          targetName: 'q',
-          selected: true,
-        },
-      ],
-      outputs: [{id: 'out0', label: 'Output 0'}],
-    });
-    expect(arch.mapping()).toMatchObject({
-      active: true,
-      editing: false,
-      canResetDefaults: true,
-      title: 'Layer 0 · Attention',
-      anchor: 'attn',
-      outputs: [{id: 'out0', label: 'Output 0'}],
-    });
-    expect(arch.mapping().pairs).toHaveLength(1);
+    // Deliver graphs and close Mapping.
+    arch.deliverGraph({side: 'ref', signature: 'decode', artifact: 'model-a', error: 'none'});
+    expect(arch.mappingError()).toBe('none');
+    arch.closeMapping();
+    fixture.detectChanges();
+    expect(arch.activeMapping()).toBeNull();
+    expect(arch.mapping().active).toBe(false);
 
     dispatchFrameMessage(frameWindow, {
       channel: 'intermediate-graph-arch',
@@ -1237,34 +1207,26 @@ describe('IntermediateGraphArch', () => {
         },
       ],
     });
-    expect(selections).toEqual([
-      [
-        {
-          label: 'Analysis Info',
-          tensorItems: undefined,
-          items: [
-            {
-              label: 'Name',
-              value: 'Layer 0',
-              shape: undefined,
-              metricBg: undefined,
-              selected: true,
-            },
-          ],
-        },
-      ],
+    expect(selections.at(-1)).toEqual([
+      {
+        label: 'Analysis Info',
+        tensorItems: undefined,
+        items: [
+          {
+            label: 'Name',
+            value: 'Layer 0',
+            shape: undefined,
+            metricBg: undefined,
+            selected: true,
+          },
+        ],
+      },
     ]);
 
-    // Outbound helper methods forward structured messages to the iframe.
+    // Outbound resetView forwards reset-view to the iframe when Mapping is inactive.
     postMessage.mockClear();
-    arch.mappingAction('edit', 'attn');
-    arch.deliverGraph({side: 'ref', signature: 'decode', artifact: 'model-a', error: 'none'});
     arch.resetView();
-    expect(postMessage.mock.calls.map((call) => call[0].type)).toEqual([
-      'mapping-action',
-      'execution-graph',
-      'reset-view',
-    ]);
+    expect(postMessage.mock.calls.map((call) => call[0].type)).toEqual(['reset-view']);
 
     // Theme attribute changes re-sync context, and fixture.destroy() disconnects all listeners.
     postMessage.mockClear();
@@ -1279,13 +1241,19 @@ describe('IntermediateGraphArch', () => {
     postMessage.mockClear();
     dispatchFrameMessage(frameWindow, {
       channel: 'intermediate-graph-arch',
-      type: 'graph-request',
-      side: 'ref',
-      signature: 'prefill',
+      type: 'open-mapping',
+      context: {
+        layer: 1,
+        block: 'MLP',
+        anchor: 'mlp',
+        label: 'MLP',
+        title: 'Layer 1',
+        stage: 'decode',
+      },
     });
     document.documentElement.dataset['theme'] = 'light';
     await Promise.resolve();
-    expect(graphRequests).toHaveLength(1);
+    expect(graphRequests).toHaveLength(2);
     expect(postMessage).not.toHaveBeenCalled();
   });
 });
