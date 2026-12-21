@@ -26,3 +26,5 @@ DEFAULT_MODEL_NAME = "default_model"
 CHAT_COMPLETIONS_ENDPOINT = "v1/chat/completions"
 # Endpoint for chat scoring completions.
 CHAT_SCORE_ENDPOINT = "v1/chat/score"
+# Endpoint for stateful Responses API generation (`previous_response_id`).
+RESPONSES_ENDPOINT = "v1/responses"

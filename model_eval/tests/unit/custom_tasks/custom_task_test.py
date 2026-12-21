@@ -128,6 +128,208 @@ class CustomTaskTest(absltest.TestCase):
       with self.subTest(response=str(malformed)):
         self.assertIsNone(tasks.chat_response_text(malformed))
 
+  def test_rejects_non_positive_max_turns(self):
+    for bad in (0, -1):
+      with self.subTest(max_turns=bad):
+        with self.assertRaisesRegex(
+            ValueError, "CustomTask.max_turns must be positive"
+        ):
+          tasks.CustomTask(
+              name="t1",
+              endpoint="v1/responses",
+              dataset="f.jsonl",
+              metric_fn=lambda p, g, r, a: {},
+              turn_driver=tasks.chain_previous_response_id,
+              max_turns=bad,
+          )
+
+  def test_rejects_invalid_turn_driver(self):
+    with self.assertRaisesRegex(
+        TypeError, "CustomTask.turn_driver must be a callable or a TurnDriver"
+    ):
+      tasks.CustomTask(
+          name="t1",
+          endpoint="v1/responses",
+          dataset="f.jsonl",
+          metric_fn=lambda p, g, r, a: {},
+          turn_driver="chain_previous_response_id",
+      )
+
+  def test_responses_request_omits_unset_fields(self):
+    self.assertEqual(tasks.responses_request("hello"), {"input": "hello"})
+    items = [{"role": "user", "content": "hi"}]
+    body = tasks.responses_request(
+        items,
+        model_name="gemma",
+        instructions="Be brief.",
+        previous_response_id="resp_1",
+        generation_config=config.GenerationConfig(
+            temperature=0.0, max_new_tokens=32
+        ),
+        reasoning_effort="none",
+        store=False,
+    )
+    self.assertEqual(
+        body,
+        {
+            "input": items,
+            "model": "gemma",
+            "instructions": "Be brief.",
+            "previous_response_id": "resp_1",
+            "temperature": 0.0,
+            "max_output_tokens": 32,
+            "reasoning": {"effort": "none"},
+            "store": False,
+        },
+    )
+    self.assertIsNot(body["input"][0], items[0])
+
+  def test_responses_output_text_prefers_top_level_then_output_parts(self):
+    self.assertEqual(
+        tasks.responses_output_text({"output_text": "top", "output": []}),
+        "top",
+    )
+    self.assertEqual(
+        tasks.responses_output_text({
+            "output": [
+                {
+                    "content": [
+                        {"type": "output_text", "text": "Hello "},
+                        {"type": "refusal", "text": "ignored"},
+                    ]
+                },
+                {"content": [{"type": "output_text", "text": "world"}]},
+            ]
+        }),
+        "Hello world",
+    )
+    for malformed in (None, {}, {"output": []}, {"output": [{}]}):
+      with self.subTest(response=str(malformed)):
+        self.assertIsNone(tasks.responses_output_text(malformed))
+
+  def test_response_id_returns_non_empty_string_id_or_none(self):
+    self.assertEqual(tasks.response_id({"id": "resp_1"}), "resp_1")
+    for no_id in (None, {}, {"id": ""}, {"id": 7}):
+      with self.subTest(response=str(no_id)):
+        self.assertIsNone(tasks.response_id(no_id))
+
+  def test_chain_previous_response_id_strips_immutable_fields(self):
+    fixed = {field: "turn-1 value" for field in tasks.CHAIN_IMMUTABLE_FIELDS}
+    row = {
+        "requests": [
+            {**fixed, "input": "a"},
+            {**fixed, "input": "b", "max_output_tokens": 16},
+        ],
+        "ground_truth": None,
+    }
+    first = tasks.chain_previous_response_id(0, (), (), row, {})
+    self.assertEqual(first, row["requests"][0])
+    self.assertIsNot(first, row["requests"][0])
+
+    second = tasks.chain_previous_response_id(
+        1, (first,), ({"id": "resp_1", "status": "completed"},), row, {}
+    )
+    self.assertEqual(
+        second,
+        {
+            "input": "b",
+            "max_output_tokens": 16,
+            "previous_response_id": "resp_1",
+        },
+    )
+    # The dataset row is untouched.
+    self.assertTrue(tasks.CHAIN_IMMUTABLE_FIELDS <= row["requests"][1].keys())
+
+    self.assertEqual(
+        tasks.chain_previous_response_id(
+            2, (first, second), ({"id": "r1"}, {"id": "r2"}), row, {}
+        ),
+        tasks.TurnDecision(stop_reason=tasks.STOP_COMPLETED),
+    )
+
+  def test_chain_previous_response_id_keeps_agent_chat_per_turn_fields(self):
+    turn = {
+        "op": "execute",
+        "model": "gemma",
+        "enabled_skills": ["qrcode"],
+        "enabled_tools": ["load_skill"],
+        "messages": [{"role": "user", "content": "hi"}],
+        "store": True,
+        "reasoning_effort": "none",
+        "max_completion_tokens": 64,
+    }
+    row = {"requests": [turn, turn], "ground_truth": None}
+    second = tasks.chain_previous_response_id(
+        1, (turn,), ({"id": "agentchat-1", "content": "ok"},), row, {}
+    )
+    self.assertEqual(
+        second,
+        {
+            "op": "execute",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": True,
+            "reasoning_effort": "none",
+            "max_completion_tokens": 64,
+            "previous_response_id": "agentchat-1",
+        },
+    )
+
+  def test_chain_previous_response_id_stops_when_chain_cannot_continue(self):
+    row = {
+        "requests": [{"input": "a"}, {"input": "b"}],
+        "ground_truth": None,
+    }
+    first = {"input": "a"}
+    self.assertEqual(
+        tasks.chain_previous_response_id(
+            1, (first,), ({"id": "r1", "status": "incomplete"},), row, {}
+        ),
+        tasks.TurnDecision(stop_reason=tasks.STOP_INCOMPLETE_PREVIOUS_RESPONSE),
+    )
+    missing_id = tasks.chain_previous_response_id(
+        1, (first,), ({"output_text": "no id"},), row, {}
+    )
+    self.assertIsInstance(missing_id, tasks.TurnDecision)
+    self.assertRegex(missing_id.error, "Response to turn 0 has no 'id'")
+    unstored = tasks.chain_previous_response_id(
+        1, ({"input": "a", "store": False},), ({"id": "r1"},), row, {}
+    )
+    self.assertIsInstance(unstored, tasks.TurnDecision)
+    self.assertRegex(unstored.error, "Turn 0 set 'store': false")
+
+  def test_append_chat_history_keeps_full_previous_messages(self):
+    system = {"role": "system", "content": "Be brief."}
+    first_user = {"role": "user", "content": "a"}
+    row = {
+        "requests": [
+            {"model": "m", "messages": [system, first_user]},
+            {"model": "m", "messages": [{"role": "user", "content": "b"}]},
+        ],
+        "ground_truth": None,
+    }
+    first = tasks.append_chat_history(0, (), (), row, {})
+    self.assertEqual(first, row["requests"][0])
+
+    reply = {"choices": [{"message": {"content": "A"}}]}
+    second = tasks.append_chat_history(1, (first,), (reply,), row, {})
+    self.assertEqual(
+        second["messages"],
+        [
+            system,
+            first_user,
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "b"},
+        ],
+    )
+    self.assertLen(row["requests"][1]["messages"], 1)
+
+    self.assertEqual(
+        tasks.append_chat_history(2, (first, second), (reply, reply), row, {}),
+        tasks.TurnDecision(stop_reason=tasks.STOP_COMPLETED),
+    )
+    no_content = tasks.append_chat_history(1, (first,), ({},), row, {})
+    self.assertRegex(no_content.error, "Response to turn 0 has no assistant")
+
 
 if __name__ == "__main__":
   absltest.main()
