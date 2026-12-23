@@ -161,6 +161,10 @@ class CustomFrameworkTest(absltest.TestCase):
       for entry in telemetry:
         self.assertIsNotNone(entry)
         self.assertGreaterEqual(entry["latency_sec"], 0.0)
+      self.assertEqual(
+          captured_row["metadata"]["errors"], [None] * len(row["requests"])
+      )
+      self.assertNotIn("stop_reason", captured_row["metadata"])
     self.assertEqual(
         samples,
         [
@@ -986,6 +990,494 @@ class CustomFrameworkTest(absltest.TestCase):
         return_value=registry,
     ):
       self.assertEqual(custom.CustomFramework.supported_task_ids(), ["a", "b"])
+
+  def test_turn_driver_chains_responses_and_records_outcome(self):
+    rows = [{
+        "requests": [
+            {"model": "gemma", "input": "one", "temperature": 0.0},
+            {"model": "gemma", "input": "two", "temperature": 0.0},
+            {"model": "gemma", "input": "three", "temperature": 0.0},
+        ],
+        "ground_truth": "gt",
+    }]
+    seen = []
+
+    def handler(request):
+      body = json.loads(request.content)
+      seen.append(body)
+      return httpx.Response(
+          200, json={"id": f"resp_{len(seen)}", "output_text": body["input"]}
+      )
+
+    captured: dict[str, Any] = {}
+
+    def metric_fn(preds, gts, rs, task_args):
+      del gts, task_args
+      captured["preds"] = list(preds)
+      captured["rows"] = list(rs)
+      return {}
+
+    task = tasks.CustomTask(
+        name="chained",
+        endpoint="v1/responses",
+        dataset=lambda _: iter(rows),
+        metric_fn=metric_fn,
+        turn_driver=tasks.chain_previous_response_id,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      _, samples = custom.CustomFramework()._run_task(_runner(), task, client)
+
+    self.assertEqual(
+        seen,
+        [
+            {"model": "gemma", "input": "one", "temperature": 0.0},
+            {"input": "two", "previous_response_id": "resp_1"},
+            {"input": "three", "previous_response_id": "resp_2"},
+        ],
+    )
+    row = captured["rows"][0]
+    self.assertEqual(row["requests"], seen)
+    self.assertEqual(row["metadata"]["errors"], [None, None, None])
+    self.assertLen(row["metadata"]["telemetry"], 3)
+    self.assertEqual(row["metadata"]["stop_reason"], tasks.STOP_COMPLETED)
+    self.assertNotIn("driver_error", row["metadata"])
+    self.assertEqual(
+        [p["output_text"] for p in captured["preds"][0]],
+        ["one", "two", "three"],
+    )
+    self.assertEqual(samples[0]["input"], seen)
+    self.assertEqual(samples[0]["stop_reason"], tasks.STOP_COMPLETED)
+    self.assertNotIn("driver_error", samples[0])
+    self.assertNotIn("metadata", samples[0])
+
+  def test_turn_driver_stops_conversation_at_first_failed_request(self):
+    rows = [{
+        "requests": [{"input": "a"}, {"input": "b"}, {"input": "c"}],
+        "ground_truth": None,
+    }]
+    seen = []
+
+    def handler(request):
+      seen.append(json.loads(request.content))
+      if len(seen) == 2:
+        return httpx.Response(409, text="invalidated")
+      return httpx.Response(200, json={"id": f"resp_{len(seen)}"})
+
+    task = tasks.CustomTask(
+        name="conflict",
+        endpoint="v1/responses",
+        dataset=lambda _: iter(rows),
+        metric_fn=lambda p, g, r, a: {},
+        turn_driver=tasks.chain_previous_response_id,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      _, samples = custom.CustomFramework()._run_task(_runner(), task, client)
+
+    self.assertLen(seen, 2)
+    self.assertLen(samples[0]["input"], 2)
+    self.assertEqual(samples[0]["prediction"], [{"id": "resp_1"}, None])
+    self.assertIsNone(samples[0]["errors"][0])
+    self.assertEqual(samples[0]["errors"][1], "HTTP 409: invalidated")
+    self.assertLen(samples[0]["telemetry"], 2)
+    self.assertEqual(samples[0]["stop_reason"], tasks.STOP_HTTP_ERROR)
+
+  def test_turn_driver_failures_are_recorded_per_row(self):
+    def raising_driver(turn_index, sent, prev, row, task_args):
+      del sent, prev, task_args
+      if turn_index == 1 and row["ground_truth"] == "raise":
+        raise RuntimeError("simulator unavailable")
+      if turn_index == 1:
+        return tasks.TurnDecision(error="bad turn")
+      return {"input": row["ground_truth"]}
+
+    rows = [
+        {"requests": [], "ground_truth": "raise"},
+        {"requests": [], "ground_truth": "decision"},
+    ]
+    captured: dict[str, Any] = {}
+
+    def metric_fn(p, g, rs, a):
+      del p, g, a
+      captured["rows"] = list(rs)
+      return {}
+
+    task = tasks.CustomTask(
+        name="driver_errors",
+        endpoint="v1/responses",
+        dataset=lambda _: iter(rows),
+        metric_fn=metric_fn,
+        turn_driver=raising_driver,
+    )
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"id": "resp"})
+        )
+    ) as client, self.assertLogs(level="ERROR") as logs:
+      _, samples = custom.CustomFramework()._run_task(_runner(), task, client)
+
+    # Driver exceptions are logged with their traceback; driver-reported
+    # errors are not.
+    self.assertLen(logs.records, 1)
+    self.assertIn("Turn driver failed at turn 1", logs.output[0])
+    self.assertIn("simulator unavailable", logs.output[0])
+
+    for sample, expected_error in zip(
+        samples,
+        ("RuntimeError: simulator unavailable", "bad turn"),
+        strict=True,
+    ):
+      # Only the attempted request is recorded, so per-request lists stay
+      # aligned and `input` stays a list of request dicts.
+      self.assertEqual(sample["input"], [{"input": sample["ground_truth"]}])
+      self.assertEqual(sample["errors"], [None])
+      self.assertLen(sample["telemetry"], 1)
+      self.assertEqual(sample["stop_reason"], tasks.STOP_DRIVER_ERROR)
+      self.assertEqual(sample["driver_error"], expected_error)
+    self.assertEqual(
+        captured["rows"][0]["metadata"]["driver_error"],
+        "RuntimeError: simulator unavailable",
+    )
+
+  def test_turn_driver_decision_precedence_and_result_type(self):
+    decisions = {
+        # A request wins over a stop reason, which is ignored.
+        0: tasks.TurnDecision(request={"turn": 0}, stop_reason="ignored"),
+        # An error wins over a request, which is not sent.
+        1: tasks.TurnDecision(request={"turn": 1}, error="aborted"),
+    }
+
+    def decision_driver(turn_index, sent, prev, row, task_args):
+      del sent, prev, row, task_args
+      return decisions[turn_index]
+
+    def string_driver(turn_index, sent, prev, row, task_args):
+      del turn_index, sent, prev, row, task_args
+      return "not a request"
+
+    for driver, expected_inputs, expected_error in (
+        (decision_driver, [{"turn": 0}], "aborted"),
+        (
+            string_driver,
+            [],
+            (
+                "Turn driver returned str; expected a dict, a TurnDecision, or"
+                " None."
+            ),
+        ),
+    ):
+      with self.subTest(driver=driver.__name__):
+        task = tasks.CustomTask(
+            name="precedence",
+            endpoint="op",
+            dataset=lambda _: iter([{"requests": [], "ground_truth": None}]),
+            metric_fn=lambda p, g, r, a: {},
+            turn_driver=driver,
+        )
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={})
+            )
+        ) as client:
+          _, samples = custom.CustomFramework()._run_task(
+              _runner(), task, client
+          )
+        self.assertEqual(samples[0]["input"], expected_inputs)
+        self.assertEqual(samples[0]["stop_reason"], tasks.STOP_DRIVER_ERROR)
+        self.assertEqual(samples[0]["driver_error"], expected_error)
+
+  def test_turn_driver_max_turns_task_arg_works_with_file_dataset(self):
+    path = self.create_tempfile(
+        "chains.jsonl",
+        content=json.dumps({
+            "requests": [{"input": "a"}, {"input": "b"}, {"input": "c"}],
+            "ground_truth": None,
+        })
+        + "\n",
+    ).full_path
+    captured: dict[str, Any] = {}
+
+    def metric_fn(p, g, r, task_args):
+      del p, g, r
+      captured["task_args"] = task_args
+      return {}
+
+    task = tasks.CustomTask(
+        name="file_chain",
+        endpoint="v1/responses",
+        dataset=path,
+        metric_fn=metric_fn,
+        turn_driver=tasks.chain_previous_response_id,
+    )
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"id": "resp"})
+        )
+    ) as client:
+      _, samples = custom.CustomFramework()._run_task(
+          _runner(), task, client, task_args={"max_turns": "2"}
+      )
+    self.assertLen(samples[0]["input"], 2)
+    self.assertEqual(samples[0]["stop_reason"], tasks.STOP_MAX_TURNS)
+    # The cap is still visible to metric_fn.
+    self.assertEqual(captured["task_args"], {"max_turns": "2"})
+
+  def test_turn_driver_respects_max_turns(self):
+    def endless_driver(turn_index, sent, prev, row, task_args):
+      del sent, prev, row, task_args
+      return {"turn": turn_index}
+
+    def three_turn_driver(turn_index, sent, prev, row, task_args):
+      del sent, prev, row, task_args
+      return {"turn": turn_index} if turn_index < 3 else None
+
+    rows = [{"requests": [], "ground_truth": None}]
+    for driver, task_max_turns, task_args, expected_turns, expected_reason in (
+        (endless_driver, None, {"max_turns": "2"}, 2, tasks.STOP_MAX_TURNS),
+        (endless_driver, 4, None, 4, tasks.STOP_MAX_TURNS),
+        # A null task arg falls back to the task's own cap.
+        (endless_driver, 4, {"max_turns": None}, 4, tasks.STOP_MAX_TURNS),
+        (endless_driver, None, {"max_turns": 3}, 3, tasks.STOP_MAX_TURNS),
+        # A driver that ends exactly at the cap completed the conversation.
+        (three_turn_driver, 3, None, 3, tasks.STOP_COMPLETED),
+    ):
+      with self.subTest(
+          driver=driver.__name__, max_turns=task_max_turns, args=task_args
+      ):
+        task = tasks.CustomTask(
+            name="capped",
+            endpoint="op",
+            dataset=lambda _: iter(rows),
+            metric_fn=lambda p, g, r, a: {},
+            turn_driver=driver,
+            max_turns=task_max_turns,
+        )
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={})
+            )
+        ) as client:
+          _, samples = custom.CustomFramework()._run_task(
+              _runner(), task, client, task_args=task_args
+          )
+        self.assertLen(samples[0]["input"], expected_turns)
+        self.assertEqual(samples[0]["stop_reason"], expected_reason)
+
+  def test_turn_driver_rejects_invalid_max_turns_task_arg(self):
+    task = tasks.CustomTask(
+        name="bad_cap",
+        endpoint="op",
+        dataset=lambda _: iter([]),
+        metric_fn=lambda p, g, r, a: {},
+        turn_driver=tasks.chain_previous_response_id,
+    )
+    for bad in ("zero", "2.5", 0, -2, True, 2.5, [3]):
+      with self.subTest(max_turns=bad):
+        with self.assertRaisesRegex(ValueError, "'max_turns' must be"):
+          custom.CustomFramework()._run_task(
+              _runner(), task, mock.MagicMock(), task_args={"max_turns": bad}
+          )
+
+  def test_turn_driver_lifecycle_runs_setup_once_and_always_tears_down(self):
+
+    class _RecordingDriver(tasks.TurnDriver):
+
+      def __init__(self, fail_setup: bool = False):
+        self.events: list[Any] = []
+        self._fail_setup = fail_setup
+
+      def setup(self, task_args):
+        self.events.append(("setup", dict(task_args)))
+        if self._fail_setup:
+          raise ValueError("missing API key")
+
+      def next_request(self, turn_index, sent, prev, row, task_args):
+        del sent, prev, task_args
+        self.events.append(("turn", row["ground_truth"], turn_index))
+        return {"turn": turn_index} if turn_index == 0 else None
+
+      def teardown(self):
+        self.events.append("teardown")
+
+    rows = [
+        {"requests": [], "ground_truth": 0},
+        {"requests": [], "ground_truth": 1},
+    ]
+    handler = mock.MagicMock(return_value=httpx.Response(200, json={}))
+
+    driver = _RecordingDriver()
+    task = tasks.CustomTask(
+        name="lifecycle",
+        endpoint="op",
+        dataset=lambda _: iter(rows),
+        metric_fn=lambda p, g, r, a: {},
+        turn_driver=driver,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      custom.CustomFramework()._run_task(
+          _runner(server_args={"model_name": "gemma"}),
+          task,
+          client,
+          task_args={"user_sim_model": "sim"},
+      )
+    self.assertEqual(
+        driver.events,
+        [
+            ("setup", {"model_name": "gemma", "user_sim_model": "sim"}),
+            ("turn", 0, 0),
+            ("turn", 0, 1),
+            ("turn", 1, 0),
+            ("turn", 1, 1),
+            "teardown",
+        ],
+    )
+
+    # Teardown also runs when evaluation fails mid-run.
+    driver = _RecordingDriver()
+    task.turn_driver = driver
+    task.sample_input_fn = mock.MagicMock(side_effect=RuntimeError("bad row"))
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      with self.assertRaisesRegex(RuntimeError, "bad row"):
+        custom.CustomFramework()._run_task(_runner(), task, client)
+    self.assertEqual(driver.events[-1], "teardown")
+
+    # A failing setup fails the run before any request is sent.
+    handler.reset_mock()
+    driver = _RecordingDriver(fail_setup=True)
+    task.turn_driver = driver
+    task.sample_input_fn = None
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      with self.assertRaisesRegex(ValueError, "missing API key"):
+        custom.CustomFramework()._run_task(_runner(), task, client)
+    handler.assert_not_called()
+    self.assertNotIn("teardown", driver.events)
+
+  def test_turn_driver_time_is_excluded_from_request_latency(self):
+    clock = [0.0]
+
+    def driver(turn_index, sent, prev, row, task_args):
+      del sent, prev, row, task_args
+      clock[0] += 100.0  # A slow simulated user.
+      return {"turn": turn_index} if turn_index < 2 else None
+
+    def handler(request):
+      del request
+      clock[0] += 1.0
+      return httpx.Response(200, json={})
+
+    task = tasks.CustomTask(
+        name="timed",
+        endpoint="op",
+        dataset=lambda _: iter([{"requests": [], "ground_truth": None}]),
+        metric_fn=lambda p, g, r, a: {},
+        turn_driver=driver,
+    )
+    with mock.patch.object(
+        custom, "time", autospec=True
+    ) as fake_time, httpx.Client(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+      # Only custom.py sees the fake clock; httpx keeps the real one.
+      fake_time.perf_counter.side_effect = lambda: clock[0]
+      _, samples = custom.CustomFramework()._run_task(_runner(), task, client)
+    self.assertEqual(
+        samples[0]["telemetry"], [{"latency_sec": 1.0}, {"latency_sec": 1.0}]
+    )
+
+  def test_turn_driver_staged_round_trip_preserves_outcomes(self):
+    rows = [{
+        "requests": [{"input": "a"}, {"input": "b"}],
+        "ground_truth": "gt",
+        "metadata": {"conversation_id": "c0"},
+    }]
+    seen = []
+
+    def handler(request):
+      seen.append(json.loads(request.content))
+      status = "incomplete" if len(seen) == 1 else "completed"
+      return httpx.Response(200, json={"id": "resp_1", "status": status})
+
+    captured: dict[str, Any] = {}
+
+    def metric_fn(p, g, rs, a):
+      del p, g, a
+      captured["rows"] = list(rs)
+      return {"n": 1.0}
+
+    def summarize(row):
+      return [request["input"] for request in row["requests"]]
+
+    for sample_input_fn in (None, summarize):
+      with self.subTest(sample_input_fn=sample_input_fn is not None):
+        seen.clear()
+        task = tasks.CustomTask(
+            name="staged_turns",
+            endpoint="v1/responses",
+            dataset=lambda _: iter(rows),
+            metric_fn=metric_fn,
+            sample_input_fn=sample_input_fn,
+            turn_driver=tasks.chain_previous_response_id,
+        )
+        registry = mock.MagicMock()
+        registry.get_task.return_value = task
+        with mock.patch.object(
+            custom.tasks_registry.TaskRegistry,
+            "global_registry",
+            return_value=registry,
+        ), mock.patch.object(
+            custom.httpx,
+            "Client",
+            return_value=httpx.Client(transport=httpx.MockTransport(handler)),
+        ):
+          stage1 = custom.CustomFramework().evaluate(
+              _runner(), ["staged_turns"], eval_args={"inference_only": True}
+          )
+        # The truncated first turn ends the chain before a doomed second turn.
+        self.assertLen(seen, 1)
+        stage1_sample = stage1.per_sample_outputs["staged_turns"][0]
+        self.assertEqual(
+            stage1_sample["stop_reason"],
+            tasks.STOP_INCOMPLETE_PREVIOUS_RESPONSE,
+        )
+        self.assertEqual(stage1_sample["metadata"], {"conversation_id": "c0"})
+
+        samples_path = self.create_tempfile().full_path
+        with open(samples_path, "w", encoding="utf-8") as f:
+          f.write(
+              json.dumps(
+                  {"task": "staged_turns", "sample_index": 0, **stage1_sample}
+              )
+              + "\n"
+          )
+        with mock.patch.object(
+            custom.tasks_registry.TaskRegistry,
+            "global_registry",
+            return_value=registry,
+        ):
+          stage2 = custom.CustomFramework().evaluate(
+              None,
+              ["staged_turns"],
+              eval_args={"score_from_samples": samples_path},
+          )
+        self.assertEqual(stage2.aggregated_metrics["staged_turns"], {"n": 1.0})
+        row = captured["rows"][0]
+        metadata = row["metadata"]
+        self.assertEqual(metadata["conversation_id"], "c0")
+        self.assertEqual(metadata["errors"], [None])
+        self.assertEqual(
+            metadata["stop_reason"], tasks.STOP_INCOMPLETE_PREVIOUS_RESPONSE
+        )
+        stage2_sample = stage2.per_sample_outputs["staged_turns"][0]
+        self.assertEqual(
+            stage2_sample["stop_reason"],
+            tasks.STOP_INCOMPLETE_PREVIOUS_RESPONSE,
+        )
+        self.assertEqual(stage2_sample["metadata"], {"conversation_id": "c0"})
+        if sample_input_fn is None:
+          self.assertEqual(row["requests"], [{"input": "a"}])
+          self.assertNotIn("sample_input", metadata)
+        else:
+          self.assertEqual(row["requests"], [])
+          self.assertEqual(metadata["sample_input"], ["a"])
 
 
 def _runner(
