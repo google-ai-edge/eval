@@ -119,7 +119,8 @@ def _resolve_subtasks_recursively(
   if entry_type == "group":
     # A task list of -1 indicates the group config must be loaded from disk.
     if subtasks == -1:
-      config = manager._get_config(name)  # pylint: disable=protected-access
+      get_config = getattr(manager, "_get_config", None)
+      config = get_config(name) if get_config is not None else {}
       subtasks = config.get("task", [])
 
     for item in subtasks:
