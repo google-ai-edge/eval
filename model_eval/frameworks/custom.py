@@ -14,7 +14,7 @@
 
 """Custom evaluation framework implementation."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import contextlib
 import itertools
 import json
@@ -22,7 +22,7 @@ import math
 import os
 import sys
 import time
-from typing import Any, TypeVar, cast
+from typing import Any, NamedTuple, TypeVar, cast
 
 from absl import logging
 from model_eval.custom_tasks import base as tasks_base
@@ -48,6 +48,10 @@ _T = TypeVar("_T")
 # Framework-level eval args consumed here (not forwarded as task args).
 INFERENCE_ONLY_ARG = "inference_only"
 SCORE_FROM_SAMPLES_ARG = "score_from_samples"
+# Task arg overriding `CustomTask.max_turns`. It stays visible to callable
+# datasets, turn drivers, and `metric_fn`, but is not passed to file datasets,
+# which accept no task args.
+MAX_TURNS_ARG = "max_turns"
 
 
 def _apply_limit(rows: Iterable[_T], limit: int | float) -> Iterator[_T]:
@@ -161,6 +165,36 @@ def _select_rows(
   return iter(rows)
 
 
+def _post_one(
+    http_client: httpx.Client, url: str, body: dict[str, Any]
+) -> tuple[Any, str | None, tasks_base.RequestTelemetry]:
+  """POSTs one JSON request body to `url`.
+
+  Args:
+    http_client: HTTP client used to issue the POST request.
+    url: Full endpoint URL (`{server_url}/{endpoint}`).
+    body: JSON request body.
+
+  Returns:
+    A tuple `(response, error, telemetry)`: the decoded JSON response (None on
+    failure), None or a description of the failure, and a `RequestTelemetry`
+    dict with the client-observed wall-clock seconds spent on the request.
+  """
+  response: Any = None
+  error: str | None = None
+  start = time.perf_counter()
+  try:
+    resp = http_client.post(url, json=body)
+    if resp.is_error:
+      error = f"HTTP {resp.status_code}: {resp.text[:_MAX_ERROR_CHARS]}"
+    else:
+      response = resp.json()
+  except (httpx.HTTPError, ValueError) as e:
+    # ValueError covers a response body that is not valid JSON.
+    error = f"{type(e).__name__}: {e}"
+  return response, error, {"latency_sec": time.perf_counter() - start}
+
+
 def _post_all(
     http_client: httpx.Client, url: str, requests: tasks_base.Requests
 ) -> tuple[
@@ -196,46 +230,255 @@ def _post_all(
       errors.append(_SKIPPED_ERROR)
       telemetry.append(None)
       continue
-    error: str | None = None
-    start = time.perf_counter()
-    try:
-      resp = http_client.post(url, json=body)
-      if resp.is_error:
-        error = f"HTTP {resp.status_code}: {resp.text[:_MAX_ERROR_CHARS]}"
-      else:
-        responses.append(resp.json())
-        errors.append(None)
-    except (httpx.HTTPError, ValueError) as e:
-      # ValueError covers a response body that is not valid JSON.
-      error = f"{type(e).__name__}: {e}"
-    telemetry.append({"latency_sec": time.perf_counter() - start})
-    if error is not None:
-      failed = True
-      responses.append(None)
-      errors.append(error)
+    response, error, entry = _post_one(http_client, url, body)
+    responses.append(response)
+    errors.append(error)
+    telemetry.append(entry)
+    failed = error is not None
   return responses, errors, telemetry
 
 
-def _with_telemetry(
+class _ConversationOutcome(NamedTuple):
+  """How a conversation driven by `CustomTask.turn_driver` ended.
+
+  Attributes:
+    stop_reason: A `tasks_base.STOP_*` constant or a driver-supplied
+      `TurnDecision.stop_reason`.
+    driver_error: The turn driver failure when `stop_reason` is
+      `STOP_DRIVER_ERROR`, else None.
+  """
+
+  stop_reason: str
+  driver_error: str | None = None
+
+
+class _Conversation(NamedTuple):
+  """Requests sent for one row by a turn driver, and their results.
+
+  Attributes:
+    requests: The request bodies actually POSTed, one per attempted turn.
+    responses: Decoded JSON responses, None for a failed request.
+    errors: None on success, or a description of the request failure.
+    telemetry: Per-request `RequestTelemetry`.
+    outcome: How the conversation ended.
+  """
+
+  requests: tasks_base.Requests
+  responses: list[Any]
+  errors: list[str | None]
+  telemetry: list[tasks_base.RequestTelemetry | None]
+  outcome: _ConversationOutcome
+
+
+def _resolve_max_turns(
+    task: tasks_base.CustomTask, task_args: tasks_base.TaskArgs
+) -> int:
+  """Returns the turn cap from the `max_turns` task arg, task, or default."""
+  value = task_args.get(MAX_TURNS_ARG, task.max_turns)
+  if value is None:
+    return tasks_base.DEFAULT_MAX_TURNS
+  try:
+    max_turns = int(value)
+  except (TypeError, ValueError) as e:
+    raise ValueError(
+        f"'max_turns' must be a positive integer; got {value!r}."
+    ) from e
+  if max_turns <= 0:
+    raise ValueError(f"'max_turns' must be a positive integer; got {value!r}.")
+  return max_turns
+
+
+def _next_turn(
+    turn_driver: tasks_base.NextRequestFn | tasks_base.TurnDriver,
+    turn_index: int,
+    requests: Sequence[dict[str, Any]],
+    responses: Sequence[Any],
     row: tasks_base.DatasetRow,
-    telemetry: list[tasks_base.RequestTelemetry | None],
+    task_args: tasks_base.TaskArgs,
+) -> tasks_base.TurnDecision:
+  """Asks `turn_driver` for the next turn and normalizes the answer."""
+  if isinstance(turn_driver, tasks_base.TurnDriver):
+    result = turn_driver.next_request(
+        turn_index, requests, responses, row, task_args
+    )
+  else:
+    result = turn_driver(turn_index, requests, responses, row, task_args)
+  if result is None:
+    return tasks_base.TurnDecision(stop_reason=tasks_base.STOP_COMPLETED)
+  if isinstance(result, tasks_base.TurnDecision):
+    return result
+  if not isinstance(result, Mapping):
+    return tasks_base.TurnDecision(
+        error=(
+            f"Turn driver returned {type(result).__name__}; expected a dict,"
+            " a TurnDecision, or None."
+        )
+    )
+  return tasks_base.TurnDecision(request=dict(result))
+
+
+def _post_turns(
+    http_client: httpx.Client,
+    url: str,
+    turn_driver: tasks_base.NextRequestFn | tasks_base.TurnDriver,
+    row: tasks_base.DatasetRow,
+    task_args: tasks_base.TaskArgs,
+    max_turns: int,
+) -> _Conversation:
+  """Runs one multi-turn conversation built turn by turn by `turn_driver`.
+
+  Each turn's request is built from the previous responses and POSTed to
+  `url`. The conversation stops when the driver ends it, the driver fails, a
+  request fails (a failed turn invalidates the rest of a stateful
+  conversation), or `max_turns` requests were sent. At the cap, the driver is
+  asked once more so a conversation it ends right there counts as completed;
+  that request is never sent. Driver and request failures are recorded (and
+  driver exceptions logged) rather than raised so a single bad row does not
+  abort a long run, and only the POST is timed, so driver latency (e.g. a
+  simulated user's LLM call) never counts towards request telemetry.
+
+  Args:
+    http_client: HTTP client used to issue POST requests.
+    url: Full endpoint URL (`{server_url}/{endpoint}`).
+    turn_driver: Builds each turn's request.
+    row: The dataset row being evaluated.
+    task_args: The merged task args passed to `turn_driver`.
+    max_turns: Maximum number of requests to send.
+
+  Returns:
+    The requests sent, with their responses, errors, telemetry, and outcome.
+  """
+  requests: tasks_base.Requests = []
+  responses: list[Any] = []
+  errors: list[str | None] = []
+  telemetry: list[tasks_base.RequestTelemetry | None] = []
+  outcome: _ConversationOutcome | None = None
+  turn_index = 0
+  while outcome is None:
+    try:
+      decision = _next_turn(
+          turn_driver,
+          turn_index,
+          tuple(requests),
+          tuple(responses),
+          row,
+          task_args,
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      # A per-turn driver failure (e.g. a simulated user's LLM call) only ends
+      # this row; configuration errors belong in `TurnDriver.setup`, which is
+      # not guarded and fails the run before any request is sent.
+      logging.exception("Turn driver failed at turn %d.", turn_index)
+      decision = tasks_base.TurnDecision(error=f"{type(e).__name__}: {e}")
+    if decision.error is not None:
+      outcome = _ConversationOutcome(
+          tasks_base.STOP_DRIVER_ERROR, decision.error
+      )
+    elif decision.request is None:
+      outcome = _ConversationOutcome(
+          decision.stop_reason or tasks_base.STOP_COMPLETED
+      )
+    elif turn_index >= max_turns:
+      logging.warning(
+          "Conversation reached max_turns=%d before the turn driver ended it.",
+          max_turns,
+      )
+      outcome = _ConversationOutcome(tasks_base.STOP_MAX_TURNS)
+    else:
+      response, error, entry = _post_one(http_client, url, decision.request)
+      requests.append(decision.request)
+      responses.append(response)
+      errors.append(error)
+      telemetry.append(entry)
+      if error is not None:
+        outcome = _ConversationOutcome(tasks_base.STOP_HTTP_ERROR)
+      turn_index += 1
+  return _Conversation(requests, responses, errors, telemetry, outcome)
+
+
+@contextlib.contextmanager
+def _turn_driver_session(
+    turn_driver: tasks_base.NextRequestFn | tasks_base.TurnDriver | None,
+    task_args: tasks_base.TaskArgs,
+) -> Iterator[None]:
+  """Runs `TurnDriver.setup` on entry and `TurnDriver.teardown` on exit.
+
+  Plain `NextRequestFn` callables (and None) have no lifecycle.
+
+  Args:
+    turn_driver: The task's turn driver, if any.
+    task_args: The merged task args passed to `TurnDriver.setup`.
+
+  Yields:
+    None, while the driver is set up.
+  """
+  if not isinstance(turn_driver, tasks_base.TurnDriver):
+    yield
+    return
+  turn_driver.setup(task_args)
+  try:
+    yield
+  finally:
+    turn_driver.teardown()
+
+
+def _with_request_outcomes(
+    row: tasks_base.DatasetRow,
+    telemetry: list[tasks_base.RequestTelemetry | None] | None,
+    errors: list[str | None],
+    outcome: _ConversationOutcome | None = None,
 ) -> tasks_base.DatasetRow:
-  """Returns a shallow copy of `row` with `metadata["telemetry"]` set.
+  """Returns a shallow copy of `row` with request outcomes in its metadata.
 
   Copying keeps the dataset's own row objects untouched while exposing the
-  per-request telemetry to `metric_fn` and `sample_input_fn`.
+  per-request telemetry and errors (plus the conversation outcome for
+  turn-driven rows) to `metric_fn` and `sample_input_fn`.
 
   Args:
     row: The dataset row that was just evaluated.
-    telemetry: Per-request telemetry dicts as returned by `_post_all`.
+    telemetry: Per-request telemetry dicts, set as `metadata["telemetry"]`
+      unless None (e.g. a samples file recorded without telemetry).
+    errors: Per-request errors, set as `metadata["errors"]`.
+    outcome: For turn-driven rows, how the conversation ended, set as
+      `metadata["stop_reason"]` and, on driver failure,
+      `metadata["driver_error"]`.
 
   Returns:
-    A shallow copy of `row` with `metadata["telemetry"]` set to `telemetry`.
+    A shallow copy of `row` with the outcomes in its metadata.
+  """
+  metadata: dict[str, Any] = dict(row.get("metadata") or {})
+  if telemetry is not None:
+    metadata["telemetry"] = telemetry
+  metadata["errors"] = errors
+  if outcome is not None:
+    metadata["stop_reason"] = outcome.stop_reason
+    if outcome.driver_error is not None:
+      metadata["driver_error"] = outcome.driver_error
+  copied: dict[str, Any] = dict(row)
+  copied["metadata"] = metadata
+  return cast(tasks_base.DatasetRow, copied)
+
+
+def _with_sample_input(
+    row: tasks_base.DatasetRow, sample_input: Any
+) -> tasks_base.DatasetRow:
+  """Returns a shallow copy of `row` with `metadata["sample_input"]` set.
+
+  Turn-driven requests cannot be rebuilt from the dataset when scoring from
+  samples, so tasks with a `sample_input_fn` get its recorded result here in
+  both inline and `--score-from-samples` runs.
+
+  Args:
+    row: The dataset row being evaluated.
+    sample_input: The row's `sample_input_fn` result.
+
+  Returns:
+    A shallow copy of `row` with `metadata["sample_input"]` set.
   """
   copied: dict[str, Any] = dict(row)
   copied["metadata"] = {
       **(row.get("metadata") or {}),
-      "telemetry": telemetry,
+      "sample_input": sample_input,
   }
   return cast(tasks_base.DatasetRow, copied)
 
@@ -280,14 +523,26 @@ def _extract_saved_task_args(
   return dict(saved) if isinstance(saved, Mapping) else {}
 
 
-_EvaluatedRow = tuple[
-    tasks_base.DatasetRow,
-    list[Any],
-    list[str | None],
-    Any,
-    dict[str, Any] | None,
-    list[tasks_base.RequestTelemetry | None] | None,
-]
+class _EvaluatedRow(NamedTuple):
+  """One evaluated dataset row.
+
+  Attributes:
+    row: The row passed to `metric_fn`, with request outcomes in its metadata.
+    prediction: Decoded responses, one per request.
+    errors: Per-request errors.
+    sample_input: The sample's recorded `"input"`.
+    raw_metadata: The dataset's own row metadata, if any.
+    telemetry: Per-request telemetry, if recorded.
+    outcome: How the conversation ended, for turn-driven rows.
+  """
+
+  row: tasks_base.DatasetRow
+  prediction: list[Any]
+  errors: list[str | None]
+  sample_input: Any
+  raw_metadata: dict[str, Any] | None
+  telemetry: list[tasks_base.RequestTelemetry | None] | None
+  outcome: _ConversationOutcome | None = None
 
 
 def _run_metric_fn(
@@ -297,9 +552,9 @@ def _run_metric_fn(
 ) -> dict[str, Any]:
   """Applies `task.metric_fn` to evaluated rows and `task_args`."""
   return task.metric_fn(
-      (pred for _, pred, _, _, _, _ in evaluated),
-      (row["ground_truth"] for row, _, _, _, _, _ in evaluated),
-      (row for row, _, _, _, _, _ in evaluated),
+      (entry.prediction for entry in evaluated),
+      (entry.row["ground_truth"] for entry in evaluated),
+      (entry.row for entry in evaluated),
       task_args,
   )
 
@@ -310,17 +565,21 @@ def _sample_outputs(
 ) -> list[dict[str, Any]]:
   """Builds per-sample output records (the samples JSONL schema)."""
   outputs = []
-  for row, pred, errors, sample_input, raw_metadata, telemetry in evaluated:
+  for entry in evaluated:
     out: dict[str, Any] = {
-        "input": sample_input,
-        "prediction": pred,
-        "errors": errors,
+        "input": entry.sample_input,
+        "prediction": entry.prediction,
+        "errors": entry.errors,
     }
-    if telemetry is not None:
-      out["telemetry"] = telemetry
-    out["ground_truth"] = row["ground_truth"]
-    if raw_metadata is not None:
-      out["metadata"] = raw_metadata
+    if entry.telemetry is not None:
+      out["telemetry"] = entry.telemetry
+    if entry.outcome is not None:
+      out["stop_reason"] = entry.outcome.stop_reason
+      if entry.outcome.driver_error is not None:
+        out["driver_error"] = entry.outcome.driver_error
+    out["ground_truth"] = entry.row["ground_truth"]
+    if entry.raw_metadata is not None:
+      out["metadata"] = entry.raw_metadata
     if task_args:
       out["task_args"] = dict(task_args)
     outputs.append(out)
@@ -343,7 +602,10 @@ class CustomFramework(base.AbstractEvalFramework):
     """Evaluates the runner across the specified custom tasks.
 
     Each row's `requests` are POSTed as JSON bodies in order to the task's
-    `endpoint` (joined to `runner.server_url`).
+    `endpoint` (joined to `runner.server_url`). For tasks with a `turn_driver`,
+    each turn's request is instead built by the driver from the previous
+    responses, which enables multi-turn conversations such as
+    `previous_response_id` chains or simulated users.
 
     Two staged modes are supported through framework-level eval args:
 
@@ -364,8 +626,8 @@ class CustomFramework(base.AbstractEvalFramework):
       limit: Optional limit on number of samples per task to generate.
       sample_range: Optional range of samples to evaluate.
       batch_size: Evaluation batch size, used for conflict checks/parity.
-      eval_args: Optional evaluation arguments. `samples`, `inference_only`,
-        and `score_from_samples` are consumed by the framework; all remaining
+      eval_args: Optional evaluation arguments. `samples`, `inference_only`, and
+        `score_from_samples` are consumed by the framework; all remaining
         entries are forwarded as `task_args` to each task's `dataset` and
         `metric_fn`, merged on top of `runner.server_args` (eval args take
         precedence on key collisions).
@@ -377,10 +639,12 @@ class CustomFramework(base.AbstractEvalFramework):
       An EvalResults instance containing all aggregated task metrics and
       outputs. The per-sample outputs contain the keys 'input', 'prediction',
       'errors', 'telemetry' (when run against a server or present in the
-      samples file), 'ground_truth', optional 'metadata', and optional
-      'task_args' (when non-empty, plus 'sample_index' when preserved from a
-      re-scored samples file); 'input' is `task.sample_input_fn(row)` when set,
-      else the row's `requests`.
+      samples file), 'stop_reason' and 'driver_error' (for tasks with a
+      `turn_driver`; 'driver_error' only when the driver failed),
+      'ground_truth', optional 'metadata', and optional 'task_args' (when
+      non-empty, plus 'sample_index' when preserved from a re-scored samples
+      file); 'input' is `task.sample_input_fn(row)` when set, else the row's
+      `requests` (the requests actually sent, for tasks with a `turn_driver`).
     """
     eval_params = self._from_unified_eval_args(
         limit, sample_range, batch_size, eval_args
@@ -473,46 +737,84 @@ class CustomFramework(base.AbstractEvalFramework):
       inference_only: If True, skip `task.metric_fn` and return empty metrics.
 
     Raises:
-      ValueError: If conflicting limit/sample options are provided.
+      ValueError: If conflicting limit/sample options are provided, or the
+        `max_turns` task arg is not a positive integer.
 
     Returns:
       A tuple `(metrics, sample_outputs)` where each entry in `sample_outputs`
       contains `'input'`, `'prediction'`, `'errors'`, `'telemetry'`,
-      `'ground_truth'`, optional `'metadata'`, and optional `'task_args'` (when
-      non-empty).
+      `'stop_reason'` and optional `'driver_error'` (for tasks with a
+      `turn_driver`), `'ground_truth'`, optional `'metadata'`, and optional
+      `'task_args'` (when non-empty).
     """
     url = f"{runner.server_url}/{task.endpoint}"
     evaluated: list[_EvaluatedRow] = []
 
     # Callable datasets and `metric_fn` receive the runner's server args (e.g.
     # `model_name`) beneath the task args from --eval-args; eval args win on
-    # collision. File datasets cannot consume args, so only eval args are
-    # passed to the loader (and rejected if non-empty).
+    # collision. File datasets cannot consume args, so only eval args (minus
+    # the framework-read `max_turns`) are passed to the loader (and rejected if
+    # non-empty).
     merged_task_args: tasks_base.TaskArgs = {
         **runner.server_args,
         **(task_args or {}),
     }
-    dataset_args = (
-        merged_task_args if callable(task.dataset) else dict(task_args or {})
+    if callable(task.dataset):
+      dataset_args = merged_task_args
+    else:
+      dataset_args = dict(task_args or {})
+      dataset_args.pop(MAX_TURNS_ARG, None)
+    turn_driver = task.turn_driver
+    max_turns = (
+        _resolve_max_turns(task, merged_task_args)
+        if turn_driver is not None
+        else 0
     )
 
-    with contextlib.closing(
-        loaders.load_dataset(task.dataset, dataset_args)
-    ) as dataset:
+    with (
+        _turn_driver_session(turn_driver, merged_task_args),
+        contextlib.closing(
+            loaders.load_dataset(task.dataset, dataset_args)
+        ) as dataset,
+    ):
       rows = _select_rows(dataset, task.name, limit, sample_range, samples)
       for row in tqdm.tqdm(rows, desc=f"Evaluating {task.name}"):
         raw_metadata = row.get("metadata")
-        responses, errors, telemetry = _post_all(
-            http_client, url, row["requests"]
-        )
-        row = _with_telemetry(row, telemetry)
+        outcome: _ConversationOutcome | None = None
+        if turn_driver is None:
+          responses, errors, telemetry = _post_all(
+              http_client, url, row["requests"]
+          )
+        else:
+          conversation = _post_turns(
+              http_client, url, turn_driver, row, merged_task_args, max_turns
+          )
+          responses = conversation.responses
+          errors = conversation.errors
+          telemetry = conversation.telemetry
+          outcome = conversation.outcome
+          row = cast(
+              tasks_base.DatasetRow,
+              {**row, "requests": conversation.requests},
+          )
+        row = _with_request_outcomes(row, telemetry, errors, outcome)
         sample_input = (
             task.sample_input_fn(row)
             if task.sample_input_fn is not None
             else row["requests"]
         )
+        if turn_driver is not None and task.sample_input_fn is not None:
+          row = _with_sample_input(row, sample_input)
         evaluated.append(
-            (row, responses, errors, sample_input, raw_metadata, telemetry)
+            _EvaluatedRow(
+                row,
+                responses,
+                errors,
+                sample_input,
+                raw_metadata,
+                telemetry,
+                outcome,
+            )
         )
 
     if inference_only:
@@ -544,7 +846,9 @@ class CustomFramework(base.AbstractEvalFramework):
       task_args: Eval args that override the `task_args` saved with the samples
         before they are passed to `task.metric_fn` (e.g. to re-score with a
         different metric configuration). Scoring from samples leaves
-        `row["requests"]` empty for tasks that set `sample_input_fn`.
+        `row["requests"]` empty for tasks that set `sample_input_fn`; tasks that
+        also have a `turn_driver` still get the recorded sample input as
+        `row["metadata"]["sample_input"]`, as in inline runs.
       allow_single_task_fallback: Whether a single-task samples file may be
         scored under a different task name when only one task is requested.
 
@@ -613,12 +917,30 @@ class CustomFramework(base.AbstractEvalFramework):
         user_meta_out = dict(raw_metadata)
         row_dict["metadata"] = dict(raw_metadata)
       row = cast(tasks_base.DatasetRow, row_dict)
-      if telemetry is not None:
-        row = _with_telemetry(row, telemetry)
       prediction: list[Any] = list(rec.get("prediction") or [])
       errors: list[str | None] = list(rec.get("errors") or [])
+      outcome: _ConversationOutcome | None = None
+      stop_reason = rec.get("stop_reason")
+      if isinstance(stop_reason, str):
+        driver_error = rec.get("driver_error")
+        outcome = _ConversationOutcome(
+            stop_reason,
+            driver_error if isinstance(driver_error, str) else None,
+        )
+      if telemetry is not None or outcome is not None:
+        row = _with_request_outcomes(row, telemetry, errors, outcome)
+      if task.turn_driver is not None and task.sample_input_fn is not None:
+        row = _with_sample_input(row, sample_input)
       evaluated.append(
-          (row, prediction, errors, sample_input, user_meta_out, telemetry)
+          _EvaluatedRow(
+              row,
+              prediction,
+              errors,
+              sample_input,
+              user_meta_out,
+              telemetry,
+              outcome,
+          )
       )
     outputs = _sample_outputs(evaluated, effective_task_args)
     for rec, out in zip(selected_records, outputs):

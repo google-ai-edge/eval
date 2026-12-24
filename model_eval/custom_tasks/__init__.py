@@ -22,8 +22,24 @@ RequestTelemetry = base.RequestTelemetry
 TaskArgs = base.TaskArgs
 CustomTask = base.CustomTask
 DatasetRow = base.DatasetRow
+NextRequestFn = base.NextRequestFn
+TurnDecision = base.TurnDecision
+TurnDriver = base.TurnDriver
+TurnResult = base.TurnResult
+CHAIN_IMMUTABLE_FIELDS = base.CHAIN_IMMUTABLE_FIELDS
+DEFAULT_MAX_TURNS = base.DEFAULT_MAX_TURNS
+STOP_COMPLETED = base.STOP_COMPLETED
+STOP_DRIVER_ERROR = base.STOP_DRIVER_ERROR
+STOP_HTTP_ERROR = base.STOP_HTTP_ERROR
+STOP_INCOMPLETE_PREVIOUS_RESPONSE = base.STOP_INCOMPLETE_PREVIOUS_RESPONSE
+STOP_MAX_TURNS = base.STOP_MAX_TURNS
+append_chat_history = base.append_chat_history
+chain_previous_response_id = base.chain_previous_response_id
 chat_request = base.chat_request
 chat_response_text = base.chat_response_text
+response_id = base.response_id
+responses_output_text = base.responses_output_text
+responses_request = base.responses_request
 TaskRegistry = registry.TaskRegistry
 
 __all__ = [
@@ -32,7 +48,23 @@ __all__ = [
     "TaskArgs",
     "CustomTask",
     "DatasetRow",
+    "NextRequestFn",
+    "TurnDecision",
+    "TurnDriver",
+    "TurnResult",
+    "CHAIN_IMMUTABLE_FIELDS",
+    "DEFAULT_MAX_TURNS",
+    "STOP_COMPLETED",
+    "STOP_DRIVER_ERROR",
+    "STOP_HTTP_ERROR",
+    "STOP_INCOMPLETE_PREVIOUS_RESPONSE",
+    "STOP_MAX_TURNS",
+    "append_chat_history",
+    "chain_previous_response_id",
     "chat_request",
     "chat_response_text",
+    "response_id",
+    "responses_output_text",
+    "responses_request",
     "TaskRegistry",
 ]
